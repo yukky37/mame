@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libfontconfig1-dev
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev libfontconfig1-dev
       - name: Build gradius3 subtarget
         run: make -j$(nproc) SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp NOWERROR=1 USE_QTDEBUG=0
       - name: Upload
