@@ -1,0 +1,19 @@
+name: gradius3-build
+on:
+  push:
+    branches: [gradius3-wait-exp]
+  workflow_dispatch:
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libfontconfig1-dev
+      - name: Build gradius3 subtarget
+        run: make -j$(nproc) SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp NOWERROR=1 USE_QTDEBUG=0
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradius3-linux
+          path: gradius3

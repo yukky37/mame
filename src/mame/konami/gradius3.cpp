@@ -17,6 +17,8 @@
 
 #include "emu.h"
 
+#include <cstdlib>
+
 #include "k051960.h"
 #include "k052109.h"
 #include "konamipt.h"
@@ -56,7 +58,8 @@ public:
 		m_subcpu(*this, "sub"),
 		m_k007232(*this, "k007232"),
 		m_k052109(*this, "k052109"),
-		m_k051960(*this, "k051960")
+		m_k051960(*this, "k051960"),
+		m_screen(*this, "screen")
 	{ }
 
 	void gradius3(machine_config &config);
@@ -83,9 +86,22 @@ private:
 	required_device<k007232_device> m_k007232;
 	required_device<k052109_device> m_k052109;
 	required_device<k051960_device> m_k051960;
+	required_device<screen_device> m_screen;
 
 	uint16_t k052109_halfword_r(offs_t offset);
 	void k052109_halfword_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	uint16_t k052109_main_r(offs_t offset);
+	void k052109_main_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	uint16_t k052109_sub_r(offs_t offset);
+	void k052109_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	void gfxram_main_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	void gfxram_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	uint8_t k051937_wait_r(offs_t offset);
+	void k051937_wait_w(offs_t offset, uint8_t data);
+	uint8_t k051960_wait_r(offs_t offset);
+	void k051960_wait_w(offs_t offset, uint8_t data);
+	static int wait_env(const char *name, const char *fallback);
+	void apply_wait(cpu_device *cpu, int base_wait, bool is_write);
 	void cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void cpuB_irqenable_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void cpuB_irqtrigger_w(uint16_t data);
@@ -240,6 +256,136 @@ void gradius3_state::k052109_halfword_w(offs_t offset, uint16_t data, uint16_t m
 	}
 }
 
+// --- experimental video-bus wait states (env-tunable) ---
+// G3W_MAIN: main CPU tile (K052109) + gfxram access wait cycles
+// G3W_SUB:  sub CPU tile + gfxram access wait cycles
+// G3W_OBJ:  sub CPU object (K051960/K051937) access wait cycles
+// G3W_MAIN_TILE/G3W_MAIN_GFX/G3W_SUB_TILE/G3W_SUB_GFX override individually
+int gradius3_state::wait_env(const char *name, const char *fallback)
+{
+	const char *v = std::getenv(name);
+	if (!v && fallback)
+		v = std::getenv(fallback);
+	return v ? std::atoi(v) : 0;
+}
+
+void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
+{
+	// G3W_MODE=fixed (default): eat base_wait cycles per access
+	// G3W_MODE=slot: wait until next grant window; period=G3W_SLOT_PERIOD
+	//   (default: base_wait if >0 else 8), phase=G3W_SLOT_PHASE.
+	//   Grant windows are aligned to the CPU cycle counter, which is
+	//   phase-locked to the screen dot clock (both derived from XTALs,
+	//   10MHz CPU vs 6MHz dot clock), approximating bus arbitration
+	//   against video fetch slots.
+	// G3W_ACTIVE_ONLY=1: apply only during active display (vpos 16..239,
+	//   hpos 0..319); no wait in blanking.
+	// G3W_WRITE_ONLY=1 / G3W_READ_ONLY=1: restrict by access direction.
+	static const char *mode = std::getenv("G3W_MODE");
+	static const int slot_period_env = wait_env("G3W_SLOT_PERIOD", nullptr);
+	static const int slot_phase = wait_env("G3W_SLOT_PHASE", nullptr);
+	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr);
+	static const int write_only = wait_env("G3W_WRITE_ONLY", nullptr);
+	static const int read_only = wait_env("G3W_READ_ONLY", nullptr);
+	if (base_wait <= 0)
+		return; // category not enabled
+	if (write_only && !is_write)
+		return;
+	if (read_only && is_write)
+		return;
+	if (active_only)
+	{
+		const int vpos = m_screen->vpos();
+		const int hpos = m_screen->hpos();
+		if (vpos < 16 || vpos >= 240 || hpos >= 320)
+			return;
+	}
+	if (mode && mode[0] == 's') // slot
+	{
+		const int period = slot_period_env > 0 ? slot_period_env : (base_wait > 0 ? base_wait : 8);
+		const uint64_t cyc = cpu->total_cycles();
+		const int rem = int((cyc + slot_phase) % uint64_t(period));
+		const int w = rem ? (period - rem) : 0;
+		if (w)
+			cpu->eat_cycles(w);
+	}
+	else if (base_wait > 0)
+	{
+		cpu->eat_cycles(base_wait);
+	}
+}
+
+uint16_t gradius3_state::k052109_main_r(offs_t offset)
+{
+	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN");
+	apply_wait(m_maincpu, w, false);
+	return k052109_halfword_r(offset);
+}
+
+void gradius3_state::k052109_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN");
+	apply_wait(m_maincpu, w, true);
+	k052109_halfword_w(offset, data, mem_mask);
+}
+
+uint16_t gradius3_state::k052109_sub_r(offs_t offset)
+{
+	static const int w = wait_env("G3W_SUB_TILE", "G3W_SUB");
+	apply_wait(m_subcpu, w, false);
+	return k052109_halfword_r(offset);
+}
+
+void gradius3_state::k052109_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	static const int w = wait_env("G3W_SUB_TILE", "G3W_SUB");
+	apply_wait(m_subcpu, w, true);
+	k052109_halfword_w(offset, data, mem_mask);
+}
+
+void gradius3_state::gfxram_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	static const int w = wait_env("G3W_MAIN_GFX", "G3W_MAIN");
+	apply_wait(m_maincpu, w, true);
+	gfxram_w(offset, data, mem_mask);
+}
+
+void gradius3_state::gfxram_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	static const int w = wait_env("G3W_SUB_GFX", "G3W_SUB");
+	apply_wait(m_subcpu, w, true);
+	gfxram_w(offset, data, mem_mask);
+}
+
+uint8_t gradius3_state::k051937_wait_r(offs_t offset)
+{
+	static const int w = wait_env("G3W_OBJ", nullptr);
+	apply_wait(m_subcpu, w, false);
+	return m_k051960->k051937_r(offset);
+}
+
+void gradius3_state::k051937_wait_w(offs_t offset, uint8_t data)
+{
+	static const int w = wait_env("G3W_OBJ", nullptr);
+	apply_wait(m_subcpu, w, true);
+	m_k051960->k051937_w(offset, data);
+}
+
+uint8_t gradius3_state::k051960_wait_r(offs_t offset)
+{
+	static const int w = wait_env("G3W_OBJ", nullptr);
+	apply_wait(m_subcpu, w, false);
+	return m_k051960->k051960_r(offset);
+}
+
+void gradius3_state::k051960_wait_w(offs_t offset, uint8_t data)
+{
+	static const int w = wait_env("G3W_OBJ", nullptr);
+	apply_wait(m_subcpu, w, true);
+	m_k051960->k051960_w(offset, data);
+}
+
+
 void gradius3_state::cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
 	if (ACCESSING_BITS_8_15)
@@ -336,8 +482,8 @@ void gradius3_state::main_map(address_map &map)
 	map(0x0e8000, 0x0e8000).w("soundlatch", FUNC(generic_latch_8_device::write));
 	map(0x0f0000, 0x0f0001).w(FUNC(gradius3_state::sound_irq_w));
 	map(0x100000, 0x103fff).ram().share("sharedram");
-	map(0x14c000, 0x153fff).rw(FUNC(gradius3_state::k052109_halfword_r), FUNC(gradius3_state::k052109_halfword_w));
-	map(0x180000, 0x19ffff).ram().w(FUNC(gradius3_state::gfxram_w)).share("k052109");
+	map(0x14c000, 0x153fff).rw(FUNC(gradius3_state::k052109_main_r), FUNC(gradius3_state::k052109_main_w));
+	map(0x180000, 0x19ffff).ram().w(FUNC(gradius3_state::gfxram_main_w)).share("k052109");
 }
 
 
@@ -347,10 +493,10 @@ void gradius3_state::sub_map(address_map &map)
 	map(0x100000, 0x103fff).ram();
 	map(0x140000, 0x140001).w(FUNC(gradius3_state::cpuB_irqenable_w));
 	map(0x200000, 0x203fff).ram().share("sharedram");
-	map(0x24c000, 0x253fff).rw(FUNC(gradius3_state::k052109_halfword_r), FUNC(gradius3_state::k052109_halfword_w));
-	map(0x280000, 0x29ffff).ram().w(FUNC(gradius3_state::gfxram_w)).share("k052109");
-	map(0x2c0000, 0x2c000f).rw(m_k051960, FUNC(k051960_device::k051937_r), FUNC(k051960_device::k051937_w)).umask16(0x00ff);
-	map(0x2c0800, 0x2c0fff).rw(m_k051960, FUNC(k051960_device::k051960_r), FUNC(k051960_device::k051960_w)).umask16(0x00ff);
+	map(0x24c000, 0x253fff).rw(FUNC(gradius3_state::k052109_sub_r), FUNC(gradius3_state::k052109_sub_w));
+	map(0x280000, 0x29ffff).ram().w(FUNC(gradius3_state::gfxram_sub_w)).share("k052109");
+	map(0x2c0000, 0x2c000f).rw(FUNC(gradius3_state::k051937_wait_r), FUNC(gradius3_state::k051937_wait_w)).umask16(0x00ff);
+	map(0x2c0800, 0x2c0fff).rw(FUNC(gradius3_state::k051960_wait_r), FUNC(gradius3_state::k051960_wait_w)).umask16(0x00ff);
 	map(0x400000, 0x5fffff).r(FUNC(gradius3_state::gfxrom_r));     /* gfx ROMs are mapped here, and copied to RAM */
 }
 
