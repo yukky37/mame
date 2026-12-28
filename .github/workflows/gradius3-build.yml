@@ -17,3 +17,34 @@ jobs:
         with:
           name: gradius3-linux
           path: gradius3
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            make
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-SDL2_ttf
+      - name: Build gradius3 subtarget (Windows)
+        run: make -j4 SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp NOWERROR=1 USE_QTDEBUG=0 PTR64=1
+      - name: Collect exe and DLLs
+        run: |
+          mkdir -p dist
+          cp gradius3.exe dist/
+          ldd gradius3.exe || true
+          for dll in $(ldd gradius3.exe | grep -i '/mingw64/' | awk '{print $3}'); do cp -v "$dll" dist/ || true; done
+          ls -la dist/
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradius3-windows
+          path: dist/
