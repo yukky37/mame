@@ -290,6 +290,9 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr, 1);
 	static const int write_only = wait_env("G3W_WRITE_ONLY", nullptr);
 	static const int read_only = wait_env("G3W_READ_ONLY", nullptr);
+	static const int frac_pct = wait_env("G3W_MAIN_FRAC", "G3W_FRAC_PCT"); // 0-99: extra +1 cycle on frac_pct% of accesses (deterministic accumulator), avg wait = base + frac/100
+	static int frac_acc = 0;
+	static const int blank_wait = wait_env("G3W_BLANK_WAIT", nullptr); // wait during blanking when ACTIVE_ONLY (default 0=free)
 	if (base_wait <= 0)
 		return; // category not enabled
 	if (write_only && !is_write)
@@ -301,7 +304,11 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 		const int vpos = m_screen->vpos();
 		const int hpos = m_screen->hpos();
 		if (vpos < 16 || vpos >= 240 || hpos >= 320)
+		{
+			if (blank_wait > 0 && !(mode && mode[0] == 's'))
+				cpu->eat_cycles(blank_wait);
 			return;
+		}
 	}
 	if (mode && mode[0] == 's') // slot
 	{
@@ -314,7 +321,13 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 	}
 	else if (base_wait > 0)
 	{
-		cpu->eat_cycles(base_wait);
+		int w = base_wait;
+		if (frac_pct > 0)
+		{
+			frac_acc += frac_pct;
+			if (frac_acc >= 100) { frac_acc -= 100; w += 1; }
+		}
+		cpu->eat_cycles(w);
 	}
 }
 
