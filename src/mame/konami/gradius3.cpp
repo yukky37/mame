@@ -100,7 +100,7 @@ private:
 	void k051937_wait_w(offs_t offset, uint8_t data);
 	uint8_t k051960_wait_r(offs_t offset);
 	void k051960_wait_w(offs_t offset, uint8_t data);
-	static int wait_env(const char *name, const char *fallback);
+	static int wait_env(const char *name, const char *fallback, int default_value = 0);
 	void apply_wait(cpu_device *cpu, int base_wait, bool is_write);
 	void cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void cpuB_irqenable_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
@@ -257,16 +257,19 @@ void gradius3_state::k052109_halfword_w(offs_t offset, uint16_t data, uint16_t m
 }
 
 // --- experimental video-bus wait states (env-tunable) ---
-// G3W_MAIN: main CPU tile (K052109) + gfxram access wait cycles
-// G3W_SUB:  sub CPU tile + gfxram access wait cycles
-// G3W_OBJ:  sub CPU object (K051960/K051937) access wait cycles
+// Defaults (hardware-like stage 4 timing, no env vars needed):
+//   G3W_MAIN=6, G3W_ACTIVE_ONLY=1
+// Any env var, when set, overrides its default (including 0 to disable).
+// G3W_MAIN: main CPU tile (K052109) + gfxram access wait cycles (default 6)
+// G3W_SUB:  sub CPU tile + gfxram access wait cycles (default 0)
+// G3W_OBJ:  sub CPU object (K051960/K051937) access wait cycles (default 0)
 // G3W_MAIN_TILE/G3W_MAIN_GFX/G3W_SUB_TILE/G3W_SUB_GFX override individually
-int gradius3_state::wait_env(const char *name, const char *fallback)
+int gradius3_state::wait_env(const char *name, const char *fallback, int default_value)
 {
 	const char *v = std::getenv(name);
 	if (!v && fallback)
 		v = std::getenv(fallback);
-	return v ? std::atoi(v) : 0;
+	return v ? std::atoi(v) : default_value;
 }
 
 void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
@@ -284,7 +287,7 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 	static const char *mode = std::getenv("G3W_MODE");
 	static const int slot_period_env = wait_env("G3W_SLOT_PERIOD", nullptr);
 	static const int slot_phase = wait_env("G3W_SLOT_PHASE", nullptr);
-	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr);
+	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr, 1);
 	static const int write_only = wait_env("G3W_WRITE_ONLY", nullptr);
 	static const int read_only = wait_env("G3W_READ_ONLY", nullptr);
 	if (base_wait <= 0)
@@ -317,14 +320,14 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 
 uint16_t gradius3_state::k052109_main_r(offs_t offset)
 {
-	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN");
+	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN", 6);
 	apply_wait(m_maincpu, w, false);
 	return k052109_halfword_r(offset);
 }
 
 void gradius3_state::k052109_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
-	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN");
+	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN", 6);
 	apply_wait(m_maincpu, w, true);
 	k052109_halfword_w(offset, data, mem_mask);
 }
@@ -345,7 +348,7 @@ void gradius3_state::k052109_sub_w(offs_t offset, uint16_t data, uint16_t mem_ma
 
 void gradius3_state::gfxram_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
-	static const int w = wait_env("G3W_MAIN_GFX", "G3W_MAIN");
+	static const int w = wait_env("G3W_MAIN_GFX", "G3W_MAIN", 6);
 	apply_wait(m_maincpu, w, true);
 	gfxram_w(offset, data, mem_mask);
 }
