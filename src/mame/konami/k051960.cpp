@@ -66,6 +66,7 @@ memory map:
 */
 
 #include "emu.h"
+#include <cstdlib>
 #include "k051960.h"
 
 #include "screen.h"
@@ -268,7 +269,8 @@ void k051960_device::vblank_callback(screen_device &screen, bool state)
 
 		// 32 clocks per active sprite, around 18 clocks per inactive sprite
 		const u32 ticks = (active * 32) + (128 - active) * 18;
-		m_sprites_busy->adjust(attotime::from_ticks(ticks * 4, clock()));
+		static const int dma_scale = std::getenv("G3W_DMA_SCALE") ? std::atoi(std::getenv("G3W_DMA_SCALE")) : 100;
+		m_sprites_busy->adjust(attotime::from_ticks(u64(ticks) * 4 * dma_scale / 100, clock()));
 	}
 }
 

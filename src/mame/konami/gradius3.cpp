@@ -113,7 +113,7 @@ private:
 	uint8_t k051960_wait_r(offs_t offset);
 	void k051960_wait_w(offs_t offset, uint8_t data);
 	static int wait_env(const char *name, const char *fallback, int default_value = 0);
-	void apply_wait(cpu_device *cpu, int base_wait, bool is_write);
+	void apply_wait(cpu_device *cpu, int base_wait, bool is_write, int cat = 0);
 	void cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void cpuB_irqenable_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void cpuB_irqtrigger_w(uint16_t data);
@@ -306,7 +306,7 @@ int gradius3_state::wait_env(const char *name, const char *fallback, int default
 // shared/obj/tile access, and vice versa (G3W_CONTENTION_SUB=1).
 static attotime g3w_last_sub_bus = attotime::zero;
 static attotime g3w_last_main_bus = attotime::zero;
-void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
+void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, int cat)
 {
 	// G3W_MODE=fixed (default): eat base_wait cycles per access
 	// G3W_MODE=slot: wait until next grant window; period=G3W_SLOT_PERIOD
@@ -331,6 +331,94 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 		const u64 fn = m_screen->frame_number();
 		if (fn != last_frame) { last_frame = fn; cpu->suspend(SUSPEND_REASON_HALT, true); m_eat_timer->adjust(attotime::from_ticks(frame_eat2, 10000000)); }
 	}
+
+	// --- Cycle-level bus arbitration model (G3W_MODE=arb) ---
+	// Faithful to jtgrad3 (FPGA) structure:
+	//  * Tile/gfxchar bus is a mutex between main (a side) and sub (b side),
+	//    arbitrated on opposite phases of the 24MHz clock; main wins ties.
+	//  * Grant is synchronised to the 6MHz pixel clock: sync1 sampled on a
+	//    p1h pixel edge (every 2 pixels), sync2 on the next pixel edge;
+	//    DTACK only after sync2. Bus is held until DTACK, so the other CPU
+	//    requesting meanwhile waits for the whole access (contention).
+	//  * Object (K051960/937) access: obj_sync set on a p1h pixel edge.
+	//  * Shared RAM: no wait (as in FPGA).
+	// Time base: 48MHz ticks (half of 24MHz) from CPU local_time.
+	// Env: G3W_ARB_PHASE (p1h phase, 0..7 in 48MHz ticks, default 0),
+	//      G3W_ARB_BASE (extra CPU cycles/access, default 0),
+	//      G3W_ARB_SUB (extra CPU cycles on sub tile/obj, default 0),
+	//      G3W_ARB_OBJ (0=obj free, default 1),
+	//      G3W_ARB_BLANK_FREE (1=no wait in blanking, default 0),
+	//      G3W_ARB_NOMUTEX (1=sync only, no main/sub contention).
+	// Use with a fine scheduler quantum (G3W_QUANTUM_HZ, e.g. 300000) so
+	// the two CPUs stay phase-locked; eat_cycles then approximates DTACK.
+	if (mode && mode[0] == 'a' && cat >= 1 && cat <= 7)
+	{
+		static const int arb_phase = wait_env("G3W_ARB_PHASE", nullptr);
+		static const int arb_base = wait_env("G3W_ARB_BASE", nullptr);
+		static const int arb_base_frac = wait_env("G3W_ARB_BASE_FRAC", nullptr);
+		static int arb_frac_acc = 0;
+		static const int arb_sub = wait_env("G3W_ARB_SUB", nullptr);
+		static const int arb_obj = wait_env("G3W_ARB_OBJ", nullptr, 1);
+		static const int arb_blank_free = wait_env("G3W_ARB_BLANK_FREE", nullptr);
+		static const int arb_nomutex = wait_env("G3W_ARB_NOMUTEX", nullptr);
+		static int64_t bus_free = 0; // 48MHz tick when tile bus becomes free
+		if (cat == 5 && !arb_obj)
+			return;
+		if (arb_blank_free)
+		{
+			const int vpos = m_screen->vpos();
+			if (vpos < 16 || vpos >= 240)
+				return;
+		}
+		const bool is_main = (cpu == &*m_maincpu);
+		const int64_t t = cpu->local_time().as_ticks(48000000);
+		if (cat >= 6)
+		{
+			// Shared-RAM mutex: single-port SRAM arbitrated between CPUs.
+			// G3W_ARB_SHARED_HOLD = hold time in 48MHz ticks (default 0=off).
+			static const int sh_hold = wait_env("G3W_ARB_SHARED_HOLD", nullptr);
+			static int64_t sh_free = 0;
+			if (sh_hold <= 0)
+				return;
+			int64_t start = t > sh_free ? t : sh_free;
+			if ((start & 1) != (is_main ? 0 : 1))
+				start++;
+			sh_free = start + sh_hold;
+			int w = int(((sh_free - t) * 10 + 47) / 48);
+			if (w > 0)
+				cpu->eat_cycles(w);
+			return;
+		}
+		int64_t start = t;
+		if (cat != 5 && !arb_nomutex && bus_free > start)
+			start = bus_free; // wait for other CPU's access to finish
+		// arbiter phase: main granted on 24MHz edge (even 48MHz tick),
+		// sub on opposite phase (odd tick)
+		int64_t grant = start;
+		if (cat != 5)
+		{
+			const int want = is_main ? 0 : 1;
+			if ((grant & 1) != want)
+				grant++;
+		}
+		// pixel sync: 6MHz pixel = 8 ticks @48MHz; p1h edge every 16 ticks
+		const int64_t rel = grant - arb_phase;
+		int64_t sync1 = arb_phase + ((rel + 15) / 16) * 16;
+		if (sync1 < grant)
+			sync1 += 16;
+		int64_t done = (cat == 5) ? sync1 : sync1 + 8; // sync2 = +1 pixel
+		if (cat != 5 && !arb_nomutex)
+			bus_free = done;
+		// wait in CPU cycles (10MHz): ticks@48MHz * 10/48, rounded up,
+		// minus nominal bus cycle already in instruction timing (env base)
+		int64_t wait_ticks = done - t;
+		int w = int((wait_ticks * 10 + 47) / 48) + arb_base + (is_main ? 0 : arb_sub);
+		if (arb_base_frac > 0) { arb_frac_acc += arb_base_frac; if (arb_frac_acc >= 100) { arb_frac_acc -= 100; w += 1; } }
+		if (w > 0)
+			cpu->eat_cycles(w);
+		return;
+	}
+
 	static const int cont_w = wait_env("G3W_CONTENTION_W", nullptr);
 	if (cont_w > 0)
 	{
@@ -394,7 +482,7 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 uint16_t gradius3_state::k052109_main_r(offs_t offset)
 {
 	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN", 6);
-	apply_wait(m_maincpu, w, false);
+	apply_wait(m_maincpu, w, false, 1);
 	return k052109_halfword_r(offset);
 }
 
@@ -402,21 +490,21 @@ void gradius3_state::k052109_main_w(offs_t offset, uint16_t data, uint16_t mem_m
 {
 	g3w_hist_add(4, m_screen->vpos());
 	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN", 6);
-	apply_wait(m_maincpu, w, true);
+	apply_wait(m_maincpu, w, true, 1);
 	k052109_halfword_w(offset, data, mem_mask);
 }
 
 uint16_t gradius3_state::k052109_sub_r(offs_t offset)
 {
 	static const int w = wait_env("G3W_SUB_TILE", "G3W_SUB");
-	apply_wait(m_subcpu, w, false);
+	apply_wait(m_subcpu, w, false, 2);
 	return k052109_halfword_r(offset);
 }
 
 void gradius3_state::k052109_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
 	static const int w = wait_env("G3W_SUB_TILE", "G3W_SUB");
-	apply_wait(m_subcpu, w, true);
+	apply_wait(m_subcpu, w, true, 2);
 	k052109_halfword_w(offset, data, mem_mask);
 }
 
@@ -424,35 +512,35 @@ void gradius3_state::gfxram_main_w(offs_t offset, uint16_t data, uint16_t mem_ma
 {
 	g3w_hist_add(5, m_screen->vpos());
 	static const int w = wait_env("G3W_MAIN_GFX", "G3W_MAIN", 6);
-	apply_wait(m_maincpu, w, true);
+	apply_wait(m_maincpu, w, true, 3);
 	gfxram_w(offset, data, mem_mask);
 }
 
 void gradius3_state::gfxram_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
 	static const int w = wait_env("G3W_SUB_GFX", "G3W_SUB");
-	apply_wait(m_subcpu, w, true);
+	apply_wait(m_subcpu, w, true, 4);
 	gfxram_w(offset, data, mem_mask);
 }
 
 uint8_t gradius3_state::k051937_wait_r(offs_t offset)
 {
 	static const int w = wait_env("G3W_OBJ", nullptr);
-	apply_wait(m_subcpu, w, false);
+	apply_wait(m_subcpu, w, false, 5);
 	return m_k051960->k051937_r(offset);
 }
 
 void gradius3_state::k051937_wait_w(offs_t offset, uint8_t data)
 {
 	static const int w = wait_env("G3W_OBJ", nullptr);
-	apply_wait(m_subcpu, w, true);
+	apply_wait(m_subcpu, w, true, 5);
 	m_k051960->k051937_w(offset, data);
 }
 
 uint8_t gradius3_state::k051960_wait_r(offs_t offset)
 {
 	static const int w = wait_env("G3W_OBJ", nullptr);
-	apply_wait(m_subcpu, w, false);
+	apply_wait(m_subcpu, w, false, 5);
 	return m_k051960->k051960_r(offset);
 }
 
@@ -486,7 +574,7 @@ void gradius3_state::k051960_wait_w(offs_t offset, uint8_t data)
 		}
 	}
 	static const int w = wait_env("G3W_OBJ", nullptr);
-	apply_wait(m_subcpu, w, true);
+	apply_wait(m_subcpu, w, true, 5);
 	m_k051960->k051960_w(offset, data);
 }
 
@@ -523,7 +611,7 @@ uint16_t gradius3_state::shared_main_r(offs_t offset)
 {
 	g3w_hist_add(1, m_screen->vpos());
 	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
-	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, false);
+	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, false, 6);
 	shared_trace("main", false, offset, m_sharedram[offset]);
 	return m_sharedram[offset];
 }
@@ -543,8 +631,15 @@ void gradius3_state::shared_main_w(offs_t offset, uint16_t data, uint16_t mem_ma
 		}
 		last_vpos = m_screen->vpos();
 	}
+	if (std::getenv("G3W_RVTRACE") && offset == 0x1ca8)
+	{
+		static uint64_t hist[17]; static u64 last_fn = ~0ULL;
+		const u64 fn = m_screen->frame_number();
+		if (fn >= 9000 && fn < 11000 && fn != last_fn) { last_fn = fn; hist[m_screen->vpos() >> 4]++; }
+		if (fn == 11000 && last_fn != fn) { last_fn = fn; std::fprintf(stderr, "RVINC"); for (int b = 0; b < 17; b++) std::fprintf(stderr, " %llu", (unsigned long long)hist[b]); std::fprintf(stderr, "\n"); }
+	}
 	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
-	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, true);
+	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, true, 6);
 	shared_trace("main", true, offset, data);
 	COMBINE_DATA(&m_sharedram[offset]);
 }
@@ -553,7 +648,7 @@ uint16_t gradius3_state::shared_sub_r(offs_t offset)
 {
 	g3w_hist_add(2, m_screen->vpos());
 	static const int w = wait_env("G3W_SHARED_SUB", nullptr);
-	apply_wait(m_subcpu, w, false);
+	apply_wait(m_subcpu, w, false, 7);
 	shared_trace("sub", false, offset, m_sharedram[offset]);
 	return m_sharedram[offset];
 }
@@ -562,7 +657,7 @@ void gradius3_state::shared_sub_w(offs_t offset, uint16_t data, uint16_t mem_mas
 {
 	g3w_hist_add(3, m_screen->vpos());
 	static const int w = wait_env("G3W_SHARED_SUB", nullptr);
-	apply_wait(m_subcpu, w, true);
+	apply_wait(m_subcpu, w, true, 7);
 	shared_trace("sub", true, offset, data);
 	COMBINE_DATA(&m_sharedram[offset]);
 }
@@ -621,7 +716,8 @@ TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::sub_scanline)
 	if (scanline == 240 && BIT(m_irqBmask, 0)) // vblank-out irq
 		m_subcpu->set_input_line(1, HOLD_LINE);
 
-	if (scanline == 16 && BIT(m_irqBmask, 1)) // sprite end DMA irq
+	static const int subirq_line = wait_env("G3W_SUBIRQ_LINE", nullptr, 16);
+	if (scanline == subirq_line && BIT(m_irqBmask, 1)) // sprite end DMA irq
 		m_subcpu->set_input_line(2, HOLD_LINE);
 
 	// G3W_FRAME_EAT: main CPU cycles stolen per frame at sprite DMA end
