@@ -84,6 +84,7 @@ private:
 	/* misc */
 	int32_t     m_priority = 0;
 	int32_t     m_irqAen = 0;
+	int32_t     m_ctrlA = 0;
 	int32_t     m_irqBmask = 0;
 
 	/* devices */
@@ -306,8 +307,20 @@ int gradius3_state::wait_env(const char *name, const char *fallback, int default
 // shared/obj/tile access, and vice versa (G3W_CONTENTION_SUB=1).
 static attotime g3w_last_sub_bus = attotime::zero;
 static attotime g3w_last_main_bus = attotime::zero;
+// G3W_RV2=1: rendezvous trace. Logs IRQ mask transitions (main ctrl bit5,
+// sub irq mask bits0-2) with 10MHz tick timestamp/frame/vpos/hpos/pc, plus
+// per-main-handler access counts by category (printed at handler exit).
+// Categories: 1 main tile, 2 sub tile, 3 main gfx, 4 sub gfx, 5 sub obj,
+// 6 main shared, 7 sub shared; suffix r/w. Also G3W_SUBIRQ_SWAP=1 selects
+// jtgrad3 IRQ assignment (sub IRQ1@16 mask0, IRQ2@240 mask1) instead of
+// MAME's (IRQ1@240 mask0, IRQ2@16 mask1), and G3W_MAINIRQ1=1 adds main
+// IRQ1@16 gated by ctrl bit4 (jtgrad3 main din bits 6/5/4 = IRQ4/2/1).
+static uint64_t g3w_rv_counts[8][2];
+static int g3w_rv_on() { static const int on = std::getenv("G3W_RV2") ? 1 : 0; return on; }
 void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, int cat)
 {
+	if (cat >= 1 && cat <= 7)
+		g3w_rv_counts[cat][is_write ? 1 : 0]++;
 	// G3W_MODE=fixed (default): eat base_wait cycles per access
 	// G3W_MODE=slot: wait until next grant window; period=G3W_SLOT_PERIOD
 	//   (default: base_wait if >0 else 8), phase=G3W_SLOT_PHASE.
@@ -684,9 +697,34 @@ static bool g3w_in_window(int vpos)
 	return vpos >= lo && vpos <= hi;
 }
 
+// G3W_RV2 poll trace: main spinning on shared flag 0x3936 (sprite build
+// busy, word offset 0x1c9b high byte) at pc 0x42c0/0x4372/0x43d4/0x4432.
+static void g3w_poll_trace(gradius3_state *st, cpu_device *cpu, screen_device *screen, uint16_t val)
+{
+	static int64_t start_t = -1; static uint64_t count = 0; static int64_t last_t = 0;
+	const int64_t t = st->machine().time().as_ticks(10000000);
+	if (val & 0xff00)
+	{
+		if (start_t < 0) { start_t = t; count = 0;
+			std::fprintf(stderr, "RV2 POLLSTART t=%lld f=%llu v=%d h=%d pc=%06x\n", (long long)t,
+				(unsigned long long)screen->frame_number(), screen->vpos(), screen->hpos(), cpu->pc()); }
+		count++; last_t = t;
+	}
+	else if (start_t >= 0)
+	{
+		std::fprintf(stderr, "RV2 POLLEND t=%lld f=%llu v=%d h=%d pc=%06x wait=%lld count=%llu\n", (long long)t,
+			(unsigned long long)screen->frame_number(), screen->vpos(), screen->hpos(), cpu->pc(),
+			(long long)(t - start_t), (unsigned long long)count);
+		start_t = -1;
+	}
+	(void)last_t;
+}
+
 uint16_t gradius3_state::shared_main_r(offs_t offset)
 {
 	g3w_hist_add(1, m_screen->vpos());
+	if (g3w_rv_on() && offset == 0x1c9b)
+		g3w_poll_trace(this, m_maincpu, m_screen, m_sharedram[offset]);
 	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
 	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, false, 6);
 	shared_trace("main", false, offset, m_sharedram[offset]);
@@ -756,7 +794,24 @@ void gradius3_state::cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask
 		m_subcpu->set_input_line(INPUT_LINE_RESET, BIT(data, 3) ? CLEAR_LINE : ASSERT_LINE);
 
 		/* bit 5 enables irq */
+		if (g3w_rv_on() && BIT(data, 5) != m_irqAen)
+		{
+			std::fprintf(stderr, "RV2 MAINIRQ %d t=%lld f=%llu v=%d h=%d pc=%06x ctrl=%02x cnt=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+				BIT(data, 5), (long long)machine().time().as_ticks(10000000),
+				(unsigned long long)m_screen->frame_number(), m_screen->vpos(), m_screen->hpos(),
+				m_maincpu->pc(), data,
+				(unsigned long long)g3w_rv_counts[1][0], (unsigned long long)g3w_rv_counts[1][1],
+				(unsigned long long)g3w_rv_counts[2][0], (unsigned long long)g3w_rv_counts[2][1],
+				(unsigned long long)g3w_rv_counts[3][0], (unsigned long long)g3w_rv_counts[3][1],
+				(unsigned long long)g3w_rv_counts[4][0], (unsigned long long)g3w_rv_counts[4][1],
+				(unsigned long long)g3w_rv_counts[5][0], (unsigned long long)g3w_rv_counts[5][1],
+				(unsigned long long)g3w_rv_counts[6][0], (unsigned long long)g3w_rv_counts[6][1],
+				(unsigned long long)g3w_rv_counts[7][0], (unsigned long long)g3w_rv_counts[7][1]);
+			if (!BIT(data, 5))
+				std::memset(g3w_rv_counts, 0, sizeof(g3w_rv_counts));
+		}
 		m_irqAen = BIT(data, 5);
+		m_ctrlA = data;
 
 		/* other bits unknown */
 		LOGMASKED(LOG_UNKNOWN, "%s: write %02x & %02x to cpuA_ctrl_w\n", machine().describe_context(), data, mem_mask >> 8);
@@ -766,7 +821,15 @@ void gradius3_state::cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask
 void gradius3_state::cpuB_irqenable_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
 	if (ACCESSING_BITS_8_15)
-		m_irqBmask = (data >> 8) & 0x07;
+	{
+		const int nmask = (data >> 8) & 0x07;
+		if (g3w_rv_on() && nmask != m_irqBmask)
+			std::fprintf(stderr, "RV2 SUBIRQ %d->%d t=%lld f=%llu v=%d h=%d pc=%06x\n",
+				m_irqBmask, nmask, (long long)machine().time().as_ticks(10000000),
+				(unsigned long long)m_screen->frame_number(), m_screen->vpos(), m_screen->hpos(),
+				m_subcpu->pc());
+		m_irqBmask = nmask;
+	}
 }
 
 INTERRUPT_GEN_MEMBER(gradius3_state::cpuA_interrupt)
@@ -790,12 +853,21 @@ TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::sub_scanline)
 {
 	int scanline = param;
 
-	if (scanline == 240 && BIT(m_irqBmask, 0)) // vblank-out irq
+	static const int subirq_swap = wait_env("G3W_SUBIRQ_SWAP", nullptr);
+	static const int mainirq1 = wait_env("G3W_MAINIRQ1", nullptr);
+	// G3W_SUBIRQ1_LINE / G3W_SUBIRQ2_LINE override the scanlines at which
+	// sub IRQ1 (mask bit0) / IRQ2 (mask bit1) are asserted.  Defaults are
+	// MAME's assignment (240/16); G3W_SUBIRQ_SWAP=1 selects jtgrad3's
+	// LVBL-edge assignment (16/240).  G3W_SUBIRQ_LINE is the old name for
+	// the IRQ2 line.
+	static const int irq1_line = wait_env("G3W_SUBIRQ1_LINE", nullptr, subirq_swap ? 16 : 240);
+	static const int irq2_line = wait_env("G3W_SUBIRQ2_LINE", "G3W_SUBIRQ_LINE", subirq_swap ? 240 : 16);
+	if (scanline == irq1_line && BIT(m_irqBmask, 0))
 		m_subcpu->set_input_line(1, HOLD_LINE);
-
-	static const int subirq_line = wait_env("G3W_SUBIRQ_LINE", nullptr, 16);
-	if (scanline == subirq_line && BIT(m_irqBmask, 1)) // sprite end DMA irq
+	if (scanline == irq2_line && BIT(m_irqBmask, 1))
 		m_subcpu->set_input_line(2, HOLD_LINE);
+	if (mainirq1 && scanline == 16 && BIT(m_ctrlA, 4))
+		m_maincpu->set_input_line(1, HOLD_LINE);
 
 	// G3W_FRAME_EAT: main CPU cycles stolen per frame at sprite DMA end
 	// (scanline 16); G3W_VBLANK_EAT: at vblank-out (scanline 240).

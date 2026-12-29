@@ -28,6 +28,107 @@ static const char copyright_notice[] =
 #include "m68kmusashi.h"
 #include "m68kdasm.h"
 
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <unordered_map>
+
+// --- Gradius III experiment: 68k instruction timing profile / scaling ---
+// Env-tunable, all off by default (no behaviour change when unset):
+//   G3K_PROF=<prefix>     profile executed opcodes/PCs/phase bins, dump at
+//                         exit to <prefix>.<tag>.txt
+//   G3K_PROF_T0/T1=<sec>  emulated-time window for profiling
+//   G3K_SCALE_MAIN=<pct>  scale maincpu instruction cycles (100 = stock)
+//   G3K_SCALE_SUB=<pct>   scale sub CPU instruction cycles
+//   G3K_SCALE_MULDIV/MOVEM/SHIFT/BRANCH/BIT/MOVE=<pct>
+//                         extra per-category scaling (added to global pct-100)
+// Scaling applies to base table cycles + handler-charged cycles (variable
+// counts and any eat_cycles waits issued during the instruction), with a
+// fractional accumulator so the average is exact.  Exception-entry cycles
+// (interrupt/TRAP entry outside the instruction) are not scaled.
+namespace {
+struct g3k_prof
+{
+	uint64_t count[0x10000] = {};
+	uint64_t cycles[0x10000] = {};
+	uint64_t bin_count[16] = {};
+	uint64_t bin_cycles[16] = {};
+	std::unordered_map<uint32_t, uint64_t> pc_count;
+	std::unordered_map<uint32_t, uint64_t> pc_cycles;
+};
+std::map<std::string, g3k_prof> g3k_profs;
+
+int g3k_env_pct(const char *name)
+{
+	const char *v = std::getenv(name);
+	return v ? std::atoi(v) : 100;
+}
+
+void g3k_dump()
+{
+	const char *prefix = std::getenv("G3K_PROF");
+	if (!prefix)
+		return;
+	for (auto &kv : g3k_profs)
+	{
+		std::string path = std::string(prefix) + "." + kv.first + ".txt";
+		FILE *f = std::fopen(path.c_str(), "w");
+		if (!f)
+			continue;
+		g3k_prof &p = kv.second;
+		for (int i = 0; i < 0x10000; i++)
+			if (p.count[i])
+				std::fprintf(f, "OP %04x %llu %llu\n", i,
+						(unsigned long long)p.count[i],
+						(unsigned long long)p.cycles[i]);
+		for (int i = 0; i < 16; i++)
+			std::fprintf(f, "BIN %d %llu %llu\n", i,
+					(unsigned long long)p.bin_count[i],
+					(unsigned long long)p.bin_cycles[i]);
+		for (auto &pc : p.pc_count)
+			std::fprintf(f, "PC %06x %llu %llu\n", pc.first,
+					(unsigned long long)pc.second,
+					(unsigned long long)p.pc_cycles[pc.first]);
+		std::fclose(f);
+	}
+}
+
+// category: 0 other, 1 muldiv, 2 movem, 3 shift, 4 branch/dbcc, 5 bit, 6 move
+int g3k_category(uint16_t op)
+{
+	if ((op & 0xf0c0) == 0xc0c0 || (op & 0xf0c0) == 0x80c0)
+		return 1; // MULU/MULS/DIVU/DIVS
+	if ((op & 0xfb80) == 0x4880)
+		return 2; // MOVEM
+	if ((op & 0xf000) == 0xe000)
+		return 3; // shift/rotate (reg + mem forms)
+	if ((op & 0xf000) == 0x6000 || (op & 0xf0f8) == 0x50c8)
+		return 4; // Bcc/BRA/BSR/DBcc
+	if ((op & 0xf100) == 0x0100 || (op & 0xff00) == 0x0800)
+		return 5; // BTST/BCHG/BCLR/BSET dynamic + static
+	if ((op & 0xc000) == 0x0000 && (op & 0x3000) != 0)
+		return 6; // MOVE.b/w/l + MOVEA
+	return 0;
+}
+
+int g3k_cat_extra_pct(int cat)
+{
+	static const int extra[7] = {
+		0,
+		g3k_env_pct("G3K_SCALE_MULDIV") - 100,
+		g3k_env_pct("G3K_SCALE_MOVEM") - 100,
+		g3k_env_pct("G3K_SCALE_SHIFT") - 100,
+		g3k_env_pct("G3K_SCALE_BRANCH") - 100,
+		g3k_env_pct("G3K_SCALE_BIT") - 100,
+		g3k_env_pct("G3K_SCALE_MOVE") - 100,
+	};
+	return extra[cat];
+}
+} // namespace
+
 // Generated data
 
 u16 m68000_musashi_device::m68ki_instruction_state_table[NUM_CPU_TYPES][0x10000]; /* opcode handler jump table */
@@ -933,10 +1034,67 @@ void m68000_musashi_device::execute_run()
 			{
 				m_run_mode = RUN_MODE_NORMAL;
 				/* Read an instruction and call its handler */
+				const int g3k_icount_before = m_icount;
 				m_ir = m68ki_read_imm_16();
 				u16 state = m_state_table[m_ir];
 				(this->*m68k_handler_table[state])();
 				m_icount -= m_cyc_instruction[m_ir];
+
+				// Gradius III experiment hook (see g3k block at top)
+				{
+					struct g3k_slot { const void *cpu = nullptr; int scale = 100; g3k_prof *prof = nullptr; int64_t frac = 0; uint32_t tick = 0; bool in_window = false; double t = 0; };
+					static g3k_slot slots[4];
+					static const char *const prof_prefix = std::getenv("G3K_PROF");
+					static const int scale_main = g3k_env_pct("G3K_SCALE_MAIN");
+					static const int scale_sub = g3k_env_pct("G3K_SCALE_SUB");
+					g3k_slot *slot = nullptr;
+					for (auto &sl : slots)
+					{
+						if (sl.cpu == this) { slot = &sl; break; }
+						if (!sl.cpu)
+						{
+							sl.cpu = this;
+							sl.scale = std::strcmp(tag(), "sub") == 0 ? scale_sub : scale_main;
+							sl.prof = prof_prefix ? &g3k_profs[tag()] : nullptr;
+							slot = &sl;
+							break;
+						}
+					}
+					const int total_cycles = g3k_icount_before - m_icount;
+					const int extra_pct = (slot->scale - 100) + g3k_cat_extra_pct(g3k_category(m_ir));
+					if (extra_pct != 0 && total_cycles > 0)
+					{
+						slot->frac += int64_t(total_cycles) * extra_pct;
+						const int64_t eat = slot->frac / 100;
+						slot->frac -= eat * 100;
+						m_icount -= int(eat);
+					}
+					if (slot->prof)
+					{
+						static const double t0 = [] { const char *v = std::getenv("G3K_PROF_T0"); return v ? std::atof(v) : 0.0; }();
+						static const double t1 = [] { const char *v = std::getenv("G3K_PROF_T1"); return v ? std::atof(v) : 1e18; }();
+						if ((++slot->tick & 15) == 0)
+						{
+							slot->t = local_time().as_double();
+							const bool was = slot->in_window;
+							slot->in_window = slot->t >= t0 && slot->t < t1;
+							if (was && !slot->in_window && slot->t >= t1)
+								g3k_dump(); // atexit does not fire under MAME exit
+						}
+						if (slot->in_window)
+						{
+							g3k_prof *prof = slot->prof;
+							const uint64_t cyc = uint64_t(total_cycles > 0 ? total_cycles : 0);
+							prof->count[m_ir]++;
+							prof->cycles[m_ir] += cyc;
+							const int bin = int(std::fmod(slot->t, 0.016896) / 0.016896 * 16.0) & 15;
+							prof->bin_count[bin]++;
+							prof->bin_cycles[bin] += cyc;
+							prof->pc_count[m_ppc]++;
+							prof->pc_cycles[m_ppc] += cyc;
+						}
+					}
+				}
 			}
 			else
 			{
