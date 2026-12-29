@@ -332,6 +332,83 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, i
 		if (fn != last_frame) { last_frame = fn; cpu->suspend(SUSPEND_REASON_HALT, true); m_eat_timer->adjust(attotime::from_ticks(frame_eat2, 10000000)); }
 	}
 
+	// --- Phase-synchronised main tile wait (G3W_MODE=phase) ---
+	// jtgrad3 analysis (report_jtgrad3.md): a main tile access is granted
+	// on a 24MHz arbiter edge, sync1 samples the grant on the next p1h
+	// edge (3MHz slot = 16 ticks @48MHz), sync2 one 6MHz pixel later
+	// (+8 ticks), DTACK after sync2.  Delay 10-25 ticks @48MHz =
+	// 2.1-5.2 CPU cycles @10MHz, avg ~3.6.  Unlike G3W_MODE=arb this
+	// applies ONLY to main-CPU tile access by default (the only
+	// category measured to drive stage-4 span); other categories get
+	// no wait at all in this mode.
+	// Env: G3W_PHASE (slot phase 0..15 ticks, default 0),
+	//      G3W_PHASE_SLOT (slot period ticks, default 16),
+	//      G3W_PHASE_SYNC2 (sync2 delay ticks, default 8),
+	//      G3W_PHASE_BASE / G3W_PHASE_BASE_FRAC (extra cycles/access,
+	//        frac = hundredths, may be negative via BASE),
+	//      G3W_PHASE_ACTIVE_ONLY (1=no wait in blanking, default 0),
+	//      G3W_PHASE_SCOPE (0=main tile, 1=+main gfx, 2=all tile/gfx/obj),
+	//      G3W_PHASE_ROUND (1=ceil each access, default 0=fractional
+	//        accumulator carrying the tick->cycle remainder, so the
+	//        average wait is the true 3.6clk not ceil-biased).
+	if (mode && mode[0] == 'p')
+	{
+		static const int ph_phase = wait_env("G3W_PHASE", nullptr);
+		static const int ph_slot = wait_env("G3W_PHASE_SLOT", nullptr, 16);
+		static const int ph_sync2 = wait_env("G3W_PHASE_SYNC2", nullptr, 8);
+		static const int ph_base = wait_env("G3W_PHASE_BASE", nullptr);
+		static const int ph_base_frac = wait_env("G3W_PHASE_BASE_FRAC", nullptr);
+		static const int ph_active = wait_env("G3W_PHASE_ACTIVE_ONLY", nullptr);
+		static const int ph_scope = wait_env("G3W_PHASE_SCOPE", nullptr);
+		static const int ph_round = wait_env("G3W_PHASE_ROUND", nullptr);
+		static int64_t ph_acc = 0; // numerator remainder, units tick*10
+		const bool in_scope = (cat == 1) || (ph_scope >= 1 && cat == 3) ||
+				(ph_scope >= 2 && cat >= 2 && cat <= 5);
+		if (!in_scope)
+			return;
+		if (ph_active)
+		{
+			const int vpos = m_screen->vpos();
+			const int hpos = m_screen->hpos();
+			if (vpos < 16 || vpos >= 240 || hpos >= 320)
+				return;
+		}
+		const bool is_main = (cpu == &*m_maincpu);
+		const int64_t t = cpu->local_time().as_ticks(48000000);
+		// arbiter edge: main on even 48MHz tick, sub on odd
+		int64_t grant = t;
+		if ((grant & 1) != (is_main ? 0 : 1))
+			grant++;
+		// sync1: next 3MHz slot edge strictly after grant sampling point
+		const int64_t rel = grant - ph_phase;
+		int64_t sync1 = ph_phase + ((rel + ph_slot - 1) / ph_slot) * ph_slot;
+		if (sync1 < grant)
+			sync1 += ph_slot;
+		const int64_t done = sync1 + ph_sync2;
+		const int64_t wait_ticks = done - t;
+		int w;
+		if (ph_round)
+		{
+			w = int((wait_ticks * 10 + 47) / 48);
+		}
+		else
+		{
+			ph_acc += wait_ticks * 10 + int64_t(ph_base_frac) * 48 / 100;
+			w = int(ph_acc / 48);
+			ph_acc -= int64_t(w) * 48;
+		}
+		w += ph_base;
+		if (ph_round && ph_base_frac > 0)
+		{
+			static int frac_acc = 0;
+			frac_acc += ph_base_frac;
+			if (frac_acc >= 100) { frac_acc -= 100; w += 1; }
+		}
+		if (w > 0)
+			cpu->eat_cycles(w);
+		return;
+	}
+
 	// --- Cycle-level bus arbitration model (G3W_MODE=arb) ---
 	// Faithful to jtgrad3 (FPGA) structure:
 	//  * Tile/gfxchar bus is a mutex between main (a side) and sub (b side),
