@@ -18,6 +18,9 @@
 #include "emu.h"
 
 #include <cstdlib>
+#include <cstdio>
+#include <unordered_map>
+#include <cstring>
 
 #include "k051960.h"
 #include "k052109.h"
@@ -52,6 +55,7 @@ public:
 	gradius3_state(const machine_config &mconfig, device_type type, const char *tag) :
 		driver_device(mconfig, type, tag),
 		m_gfxram(*this, "k052109"),
+		m_sharedram(*this, "sharedram"),
 		m_gfxrom(*this, "k051960"),
 		m_maincpu(*this, "maincpu"),
 		m_audiocpu(*this, "audiocpu"),
@@ -59,7 +63,9 @@ public:
 		m_k007232(*this, "k007232"),
 		m_k052109(*this, "k052109"),
 		m_k051960(*this, "k051960"),
-		m_screen(*this, "screen")
+		m_screen(*this, "screen"),
+		m_eat_timer(*this, "eattimer"),
+		m_sub_eat_timer(*this, "subeattimer")
 	{ }
 
 	void gradius3(machine_config &config);
@@ -72,6 +78,7 @@ protected:
 private:
 	/* memory pointers */
 	required_shared_ptr<uint16_t> m_gfxram;
+	required_shared_ptr<uint16_t> m_sharedram;
 	required_region_ptr<uint8_t> m_gfxrom;
 
 	/* misc */
@@ -96,6 +103,11 @@ private:
 	void k052109_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void gfxram_main_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
 	void gfxram_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	uint16_t shared_main_r(offs_t offset);
+	void shared_main_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	uint16_t shared_sub_r(offs_t offset);
+	void shared_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+	void shared_trace(const char *who, bool is_write, offs_t offset, uint16_t data);
 	uint8_t k051937_wait_r(offs_t offset);
 	void k051937_wait_w(offs_t offset, uint8_t data);
 	uint8_t k051960_wait_r(offs_t offset);
@@ -112,6 +124,10 @@ private:
 	uint32_t screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	INTERRUPT_GEN_MEMBER(cpuA_interrupt);
 	TIMER_DEVICE_CALLBACK_MEMBER(sub_scanline);
+	TIMER_DEVICE_CALLBACK_MEMBER(eat_resume);
+	required_device<timer_device> m_eat_timer;
+	TIMER_DEVICE_CALLBACK_MEMBER(sub_eat_resume);
+	required_device<timer_device> m_sub_eat_timer;
 	void volume_callback(uint8_t data);
 	K052109_CB_MEMBER(tile_callback);
 	K051960_CB_MEMBER(sprite_callback);
@@ -264,6 +280,18 @@ void gradius3_state::k052109_halfword_w(offs_t offset, uint16_t data, uint16_t m
 // G3W_SUB:  sub CPU tile + gfxram access wait cycles (default 0)
 // G3W_OBJ:  sub CPU object (K051960/K051937) access wait cycles (default 0)
 // G3W_MAIN_TILE/G3W_MAIN_GFX/G3W_SUB_TILE/G3W_SUB_GFX override individually
+
+// G3W_HIST=1: vpos histogram (16-line bins) of access categories, printed
+// once at frame 12000. Categories: 0 main shared w, 1 main shared r,
+// 2 sub shared r, 3 sub shared w, 4 main tile w, 5 main gfx w, 6 sub obj w
+static uint64_t g3w_hist[7][17];
+static uint64_t g3w_hist_frame = 0;
+static void g3w_hist_add(int cat, int vpos)
+{
+	static const int on = std::getenv("G3W_HIST") ? 1 : 0;
+	if (on && g3w_hist_frame >= 9000 && g3w_hist_frame < 11000) g3w_hist[cat][vpos >> 4]++;
+}
+
 int gradius3_state::wait_env(const char *name, const char *fallback, int default_value)
 {
 	const char *v = std::getenv(name);
@@ -272,6 +300,12 @@ int gradius3_state::wait_env(const char *name, const char *fallback, int default
 	return v ? std::atoi(v) : default_value;
 }
 
+
+// Bus contention model: G3W_CONTENTION_W cycles eaten when main accesses
+// shared/tile within G3W_CONTENTION_WINDOW cycles (10MHz) after a sub
+// shared/obj/tile access, and vice versa (G3W_CONTENTION_SUB=1).
+static attotime g3w_last_sub_bus = attotime::zero;
+static attotime g3w_last_main_bus = attotime::zero;
 void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 {
 	// G3W_MODE=fixed (default): eat base_wait cycles per access
@@ -290,6 +324,32 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write)
 	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr, 1);
 	static const int write_only = wait_env("G3W_WRITE_ONLY", nullptr);
 	static const int read_only = wait_env("G3W_READ_ONLY", nullptr);
+	static const int frame_eat2 = wait_env("G3W_FRAME_EAT", nullptr);
+	if (frame_eat2 > 0 && cpu == &*m_maincpu)
+	{
+		static u64 last_frame = ~0ULL;
+		const u64 fn = m_screen->frame_number();
+		if (fn != last_frame) { last_frame = fn; cpu->suspend(SUSPEND_REASON_HALT, true); m_eat_timer->adjust(attotime::from_ticks(frame_eat2, 10000000)); }
+	}
+	static const int cont_w = wait_env("G3W_CONTENTION_W", nullptr);
+	if (cont_w > 0)
+	{
+		static const int cont_win = wait_env("G3W_CONTENTION_WINDOW", nullptr, 16);
+		static const int cont_sub = wait_env("G3W_CONTENTION_SUB", nullptr);
+		const attotime now = machine().time();
+		if (cpu == &*m_maincpu)
+		{
+			if ((now - g3w_last_sub_bus) < attotime::from_ticks(cont_win, 10000000))
+				cpu->eat_cycles(cont_w);
+			g3w_last_main_bus = now;
+		}
+		else if (cpu == &*m_subcpu)
+		{
+			if (cont_sub && (now - g3w_last_main_bus) < attotime::from_ticks(cont_win, 10000000))
+				cpu->eat_cycles(cont_w);
+			g3w_last_sub_bus = now;
+		}
+	}
 	static const int frac_pct = wait_env("G3W_MAIN_FRAC", "G3W_FRAC_PCT"); // 0-99: extra +1 cycle on frac_pct% of accesses (deterministic accumulator), avg wait = base + frac/100
 	static int frac_acc = 0;
 	static const int blank_wait = wait_env("G3W_BLANK_WAIT", nullptr); // wait during blanking when ACTIVE_ONLY (default 0=free)
@@ -340,6 +400,7 @@ uint16_t gradius3_state::k052109_main_r(offs_t offset)
 
 void gradius3_state::k052109_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
+	g3w_hist_add(4, m_screen->vpos());
 	static const int w = wait_env("G3W_MAIN_TILE", "G3W_MAIN", 6);
 	apply_wait(m_maincpu, w, true);
 	k052109_halfword_w(offset, data, mem_mask);
@@ -361,6 +422,7 @@ void gradius3_state::k052109_sub_w(offs_t offset, uint16_t data, uint16_t mem_ma
 
 void gradius3_state::gfxram_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
+	g3w_hist_add(5, m_screen->vpos());
 	static const int w = wait_env("G3W_MAIN_GFX", "G3W_MAIN", 6);
 	apply_wait(m_maincpu, w, true);
 	gfxram_w(offset, data, mem_mask);
@@ -396,11 +458,114 @@ uint8_t gradius3_state::k051960_wait_r(offs_t offset)
 
 void gradius3_state::k051960_wait_w(offs_t offset, uint8_t data)
 {
+	g3w_hist_add(6, m_screen->vpos());
+	// G3W_OBJ_DEADLINE=<scanline>: if sub still writing object RAM after
+	// deadline (sprite DMA window missed), suspend sub until next vblank
+	// (240) once per frame. G3W_OBJ_DEADLINE_MODE=1: until scanline 16.
+	static const char *odl_s = std::getenv("G3W_OBJ_DEADLINE");
+	static const int odl = odl_s ? std::atoi(odl_s) : -1;
+	if (odl >= 0)
+	{
+		const int vpos = m_screen->vpos();
+		if (vpos > odl && vpos < 240)
+		{
+			static u64 last_frame = ~0ULL;
+			const u64 fn = m_screen->frame_number();
+			if (fn != last_frame)
+			{
+				last_frame = fn;
+				static const int mode = wait_env("G3W_OBJ_DEADLINE_MODE", nullptr);
+				const int target = mode == 1 ? (264 + 16) : 240;
+				const int dots = (target - vpos) * 384 - m_screen->hpos();
+				if (dots > 0)
+				{
+					m_subcpu->suspend(SUSPEND_REASON_HALT, true);
+					m_sub_eat_timer->adjust(attotime::from_ticks(dots, 6000000));
+				}
+			}
+		}
+	}
 	static const int w = wait_env("G3W_OBJ", nullptr);
 	apply_wait(m_subcpu, w, true);
 	m_k051960->k051960_w(offset, data);
 }
 
+
+// Shared RAM (main 0x100000 / sub 0x200000): rendezvous flag area.
+// G3W_TRACE_SHARED=1 logs access counts per PC/offset at powers of two.
+// G3W_SHARED_MAIN / G3W_SHARED_SUB: per-access wait cycles (apply_wait).
+
+void gradius3_state::shared_trace(const char *who, bool is_write, offs_t offset, uint16_t data)
+{
+	static const int trace = wait_env("G3W_TRACE_SHARED", nullptr);
+	if (!trace)
+		return;
+	static std::unordered_map<uint64_t, uint64_t> counts;
+	cpu_device *cpu = (who[0] == 'm') ? &*m_maincpu : &*m_subcpu;
+	const uint64_t key = (uint64_t(cpu->pc()) << 20) | (uint64_t(offset) << 2) | (is_write ? 2 : 0) | (who[0] == 's' ? 1 : 0);
+	const uint64_t c = ++counts[key];
+	if ((c & (c - 1)) == 0 && c >= 1024)
+		std::fprintf(stderr, "SHARED %s %c pc=%06x off=%04x data=%04x count=%llu frame=%llu vpos=%d\n",
+			who, is_write ? 'w' : 'r', cpu->pc(), offset, data,
+			(unsigned long long)c, (unsigned long long)m_screen->frame_number(), m_screen->vpos());
+}
+
+static bool g3w_in_window(int vpos)
+{
+	static const char *win = std::getenv("G3W_SHARED_WINDOW");
+	if (!win) return true;
+	static const int lo = std::atoi(win);
+	static const int hi = std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263;
+	return vpos >= lo && vpos <= hi;
+}
+
+uint16_t gradius3_state::shared_main_r(offs_t offset)
+{
+	g3w_hist_add(1, m_screen->vpos());
+	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
+	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, false);
+	shared_trace("main", false, offset, m_sharedram[offset]);
+	return m_sharedram[offset];
+}
+
+void gradius3_state::shared_main_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	g3w_hist_add(0, m_screen->vpos());
+	if (std::getenv("G3W_LASTWRITE"))
+	{
+		static u64 cur_frame = ~0ULL; static int last_vpos = -1; static uint64_t hist[17];
+		const u64 fn = m_screen->frame_number();
+		if (fn != cur_frame)
+		{
+			if (cur_frame >= 9000 && cur_frame < 11000 && last_vpos >= 0) hist[last_vpos >> 4]++;
+			if (fn == 11000) { std::fprintf(stderr, "LASTWRITE"); for (int b = 0; b < 17; b++) std::fprintf(stderr, " %llu", (unsigned long long)hist[b]); std::fprintf(stderr, "\n"); }
+			cur_frame = fn; last_vpos = -1;
+		}
+		last_vpos = m_screen->vpos();
+	}
+	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
+	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, true);
+	shared_trace("main", true, offset, data);
+	COMBINE_DATA(&m_sharedram[offset]);
+}
+
+uint16_t gradius3_state::shared_sub_r(offs_t offset)
+{
+	g3w_hist_add(2, m_screen->vpos());
+	static const int w = wait_env("G3W_SHARED_SUB", nullptr);
+	apply_wait(m_subcpu, w, false);
+	shared_trace("sub", false, offset, m_sharedram[offset]);
+	return m_sharedram[offset];
+}
+
+void gradius3_state::shared_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask)
+{
+	g3w_hist_add(3, m_screen->vpos());
+	static const int w = wait_env("G3W_SHARED_SUB", nullptr);
+	apply_wait(m_subcpu, w, true);
+	shared_trace("sub", true, offset, data);
+	COMBINE_DATA(&m_sharedram[offset]);
+}
 
 void gradius3_state::cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
@@ -439,6 +604,16 @@ INTERRUPT_GEN_MEMBER(gradius3_state::cpuA_interrupt)
 }
 
 
+TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::eat_resume)
+{
+	m_maincpu->resume(SUSPEND_REASON_HALT);
+}
+
+TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::sub_eat_resume)
+{
+	m_subcpu->resume(SUSPEND_REASON_HALT);
+}
+
 TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::sub_scanline)
 {
 	int scanline = param;
@@ -448,10 +623,94 @@ TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::sub_scanline)
 
 	if (scanline == 16 && BIT(m_irqBmask, 1)) // sprite end DMA irq
 		m_subcpu->set_input_line(2, HOLD_LINE);
+
+	// G3W_FRAME_EAT: main CPU cycles stolen per frame at sprite DMA end
+	// (scanline 16); G3W_VBLANK_EAT: at vblank-out (scanline 240).
+	// Models DMA bus steal / rendezvous deadline pressure.
+	if (std::getenv("G3W_PCSAMPLE"))
+	{
+		static uint64_t pc_hist[256];
+		static uint64_t sub_pc_hist[256];
+		const u64 fn = m_screen->frame_number();
+		if (fn >= 9000 && fn < 11000)
+		{
+			pc_hist[(m_maincpu->pc() >> 12) & 0xff]++;
+			sub_pc_hist[(m_subcpu->pc() >> 12) & 0xff]++;
+		}
+		if (scanline == 0 && fn == 11000)
+		{
+			for (int i = 0; i < 256; i++) if (pc_hist[i]) std::fprintf(stderr, "PCMAIN %03x000 %llu\n", i, (unsigned long long)pc_hist[i]);
+			for (int i = 0; i < 256; i++) if (sub_pc_hist[i]) std::fprintf(stderr, "PCSUB %03x000 %llu\n", i, (unsigned long long)sub_pc_hist[i]);
+		}
+	}
+	g3w_hist_frame = m_screen->frame_number();
+	if (std::getenv("G3W_HIST") && scanline == 0 && m_screen->frame_number() == 11000)
+	{
+		static const char *names[7] = { "main_shared_w", "main_shared_r", "sub_shared_r", "sub_shared_w", "main_tile_w", "main_gfx_w", "sub_obj_w" };
+		for (int c = 0; c < 7; c++)
+		{
+			std::fprintf(stderr, "HIST %s", names[c]);
+			for (int b = 0; b < 17; b++) std::fprintf(stderr, " %llu", (unsigned long long)g3w_hist[c][b]);
+			std::fprintf(stderr, "\n");
+		}
+	}
+	static const int frame_eat = wait_env("G3W_FRAME_EAT", nullptr);
+	static const int vblank_eat = wait_env("G3W_VBLANK_EAT", nullptr);
+	if (scanline == 16 && frame_eat > 0)
+		m_maincpu->eat_cycles(frame_eat);
+	if (scanline == 240 && vblank_eat > 0)
+		m_maincpu->eat_cycles(vblank_eat);
 }
 
 void gradius3_state::cpuB_irqtrigger_w(uint16_t data)
 {
+	// G3W_TRACE=1: log main->sub trigger timing (frame/vpos/hpos/pc).
+	// G3W_DEADLINE=<scanline>: phase-sensitive rendezvous deadline model.
+	//   If main triggers sub after deadline scanline within active display
+	//   (deadline < vpos < 240), main is suspended until target boundary:
+	//   G3W_DEADLINE_MODE=0 next vblank start (240), =1 next scanline 16
+	//   (sprite DMA end), =2 eat G3W_DEADLINE_EAT cycles instead.
+	//   Once per frame. Models: late rendezvous => logic slips a frame.
+	static const int trace = wait_env("G3W_TRACE", nullptr);
+	static const char *deadline_s = std::getenv("G3W_DEADLINE");
+	static const int deadline = deadline_s ? std::atoi(deadline_s) : -1;
+	static const int deadline_mode = wait_env("G3W_DEADLINE_MODE", nullptr);
+	static const int deadline_eat = wait_env("G3W_DEADLINE_EAT", nullptr);
+	const int vpos = m_screen->vpos();
+	const int hpos = m_screen->hpos();
+	if (trace)
+		std::fprintf(stderr, "TRIG %llu %d %d %06x %04x %d\n",
+			(unsigned long long)m_screen->frame_number(), vpos, hpos,
+			m_maincpu->pc(), data, m_irqBmask);
+	if (deadline >= 0 && vpos > deadline && vpos < 240)
+	{
+		static u64 last_slip_frame = ~0ULL;
+		const u64 fn = m_screen->frame_number();
+		if (fn != last_slip_frame)
+		{
+			last_slip_frame = fn;
+			if (trace)
+				std::fprintf(stderr, "SLIP %llu %d %d\n", (unsigned long long)fn, vpos, hpos);
+			if (deadline_mode == 2)
+			{
+				if (deadline_eat > 0)
+				{
+					m_maincpu->suspend(SUSPEND_REASON_HALT, true);
+					m_eat_timer->adjust(attotime::from_ticks(deadline_eat, 10000000));
+				}
+			}
+			else
+			{
+				const int target = (deadline_mode == 1) ? (264 + 16) : 240;
+				const int dots = (target - vpos) * 384 - hpos;
+				if (dots > 0)
+				{
+					m_maincpu->suspend(SUSPEND_REASON_HALT, true);
+					m_eat_timer->adjust(attotime::from_ticks(dots, 6000000));
+				}
+			}
+		}
+	}
 	if (BIT(m_irqBmask, 2))
 	{
 		LOGMASKED(LOG_IRQ, "%s: trigger cpu B irq 4 %04x\n", machine().describe_context(), data);
@@ -497,7 +756,7 @@ void gradius3_state::main_map(address_map &map)
 	map(0x0e0000, 0x0e0001).w("watchdog", FUNC(watchdog_timer_device::reset16_w));
 	map(0x0e8000, 0x0e8000).w("soundlatch", FUNC(generic_latch_8_device::write));
 	map(0x0f0000, 0x0f0001).w(FUNC(gradius3_state::sound_irq_w));
-	map(0x100000, 0x103fff).ram().share("sharedram");
+	map(0x100000, 0x103fff).rw(FUNC(gradius3_state::shared_main_r), FUNC(gradius3_state::shared_main_w)).share("sharedram");
 	map(0x14c000, 0x153fff).rw(FUNC(gradius3_state::k052109_main_r), FUNC(gradius3_state::k052109_main_w));
 	map(0x180000, 0x19ffff).ram().w(FUNC(gradius3_state::gfxram_main_w)).share("k052109");
 }
@@ -508,7 +767,7 @@ void gradius3_state::sub_map(address_map &map)
 	map(0x000000, 0x0fffff).rom();
 	map(0x100000, 0x103fff).ram();
 	map(0x140000, 0x140001).w(FUNC(gradius3_state::cpuB_irqenable_w));
-	map(0x200000, 0x203fff).ram().share("sharedram");
+	map(0x200000, 0x203fff).rw(FUNC(gradius3_state::shared_sub_r), FUNC(gradius3_state::shared_sub_w)).share("sharedram");
 	map(0x24c000, 0x253fff).rw(FUNC(gradius3_state::k052109_sub_r), FUNC(gradius3_state::k052109_sub_w));
 	map(0x280000, 0x29ffff).ram().w(FUNC(gradius3_state::gfxram_sub_w)).share("k052109");
 	map(0x2c0000, 0x2c000f).rw(FUNC(gradius3_state::k051937_wait_r), FUNC(gradius3_state::k051937_wait_w)).umask16(0x00ff);
@@ -628,13 +887,18 @@ void gradius3_state::gradius3(machine_config &config)
 
 	M68000(config, m_subcpu, 10_MHz_XTAL);
 	m_subcpu->set_addrmap(AS_PROGRAM, &gradius3_state::sub_map);
+	TIMER(config, "eattimer").configure_generic(FUNC(gradius3_state::eat_resume));
+	TIMER(config, "subeattimer").configure_generic(FUNC(gradius3_state::sub_eat_resume));
 	TIMER(config, "scantimer").configure_scanline(FUNC(gradius3_state::sub_scanline), "screen", 0, 1);
 	/* 4 is triggered by cpu A, the others are unknown but required for the game to run. */
 
 	Z80(config, m_audiocpu, 3.579545_MHz_XTAL);
 	m_audiocpu->set_addrmap(AS_PROGRAM, &gradius3_state::sound_map);
 
-	config.set_maximum_quantum(attotime::from_hz(6000));
+	{
+		const char *q = std::getenv("G3W_QUANTUM_HZ");
+		config.set_maximum_quantum(attotime::from_hz(q ? std::atoi(q) : 6000));
+	}
 
 	WATCHDOG_TIMER(config, "watchdog");
 
