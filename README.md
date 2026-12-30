@@ -1,101 +1,193 @@
-# MAME
+# Gradius III timing experiments for MAME
 
-## What is MAME?
+[English](#english) | [日本語](#日本語)
 
-MAME is a multi-purpose emulation framework.
+## English
 
-MAME's purpose is to preserve decades of software history. As electronic technology continues to rush forward, MAME prevents this important "vintage" software from being lost and forgotten. This is achieved by documenting the hardware and how it functions. The source code to MAME serves as this documentation. The fact that the software is usable serves primarily to validate the accuracy of the documentation (how else can you prove that you have recreated the hardware faithfully?). Over time, MAME (originally stood for Multiple Arcade Machine Emulator) absorbed the sister-project MESS (Multi Emulator Super System), so MAME now documents a wide variety of (mostly vintage) computers, video game consoles and calculators, in addition to the arcade video games that were its initial focus.
+This branch is an unofficial experiment to reproduce the Stage 4 slowdown of
+*Gradius III* (Konami, 1989) in MAME at close to real-hardware speed. It is not
+official MAME documentation. The changes are concentrated in
+`src/mame/konami/gradius3.cpp` and `src/mame/konami/k051960.cpp`, with
+additional environment-tunable experiments and tracing hooks left in the code.
 
-## Where can I find out more?
+### What was changed
 
-* [Official MAME Development Team Site](https://www.mamedev.org/) (includes binary downloads, wiki, forums, and more)
-* [MAME Testers](https://mametesters.org/) (official bug tracker for MAME)
+1. **Sub-CPU IRQ assignment (swapped)**
+   - Upstream MAME assigns sub-CPU IRQ1 to scanline 240 and IRQ2 to scanline 16.
+   - This branch uses IRQ1 at scanline 16 and IRQ2 at scanline 240, matching
+     the LVBL both-edges assignment shown in the circuit reference:
+     <https://github.com/jotego/jtcores/blob/master/cores/grad3/hdl/jtgrad3_int.v>
+   - The main CPU polls a shared-RAM flag meaning "sprite construction in
+     progress" shortly after VBLANK. With the upstream assignment, that flag is
+     already clear when the main CPU arrives, so the wait never happens. With
+     the assignment used here, sprite construction starts at scanline 240 and
+     races with the main CPU's polling. When the main handler misses the next
+     VBLANK edge, a whole game tick slips by one frame. This is the main cause
+     of the reproduced slowdown.
 
-### Community
+2. **Phase-synchronised wait for main-CPU tile access**
+   - A main-CPU tile (K052109) access waits for the next 3 MHz slot, then for a
+     second synchronisation stage one 6 MHz pixel later. This models the
+     hardware DTACK arbitration path.
+   - The resulting delay is about 2.1-5.2 CPU cycles per access at 10 MHz,
+     averaging about 3.6 cycles. A fractional accumulator preserves the true
+     average instead of rounding every access up.
 
-* [r/MAME](https://www.reddit.com/r/MAME/) on Reddit
-* [MAMEdev Forum](https://forum.mamedev.org/)
-* [MAMEdev Discussions](https://github.com/orgs/mamedev/discussions) on GitHub
+3. **DMA start offset and shared-RAM wait (timing adjustment)**
+   - The sprite DMA busy timing is offset by +650 CPU cycles
+     (`G3W_DMA_OFFSET_CYC=650`).
+   - Main-CPU shared-RAM accesses during scanlines 240-258 wait 5 cycles each
+     (`G3W_SHARED_MAIN=5`, `G3W_SHARED_WINDOW=240-258`).
+   - These two values adjust the race between the flag being set and the main
+     CPU reaching the poll. They correspond to the delay from the LVBL edge to
+     DMA notification and to shared-RAM contention during sprite construction,
+     but they are fitted parameters, not proven hardware structure.
 
-## Development
+The IRQ change alone makes Stage 4 heavier than real hardware, so items 2 and
+3 were adjusted to match the measured hardware timing below.
 
-![Alt](https://repobeats.axiom.co/api/embed/8461d8ae4630322dafc736fc25782de214b49630.svg "Repobeats analytics image")
+### Measurements
 
-### CI status and code scanning
+Stage 4 span from the cave section to the blackout, stock ROM set:
 
-[![CI (Linux)](https://github.com/mamedev/mame/workflows/CI%20(Linux)/badge.svg)](https://github.com/mamedev/mame/actions/workflows/ci-linux.yml) [![CI (Windows](https://github.com/mamedev/mame/workflows/CI%20(Windows)/badge.svg)](https://github.com/mamedev/mame/actions/workflows/ci-windows.yml) [![CI (macOS)](https://github.com/mamedev/mame/workflows/CI%20(macOS)/badge.svg)](https://github.com/mamedev/mame/actions/workflows/ci-macos.yml) [![Compile UI translations](https://github.com/mamedev/mame/workflows/Compile%20UI%20translations/badge.svg)](https://github.com/mamedev/mame/actions/workflows/language.yml) [![Build documentation](https://github.com/mamedev/mame/workflows/Build%20documentation/badge.svg)](https://github.com/mamedev/mame/actions/workflows/docs.yml)  [![Coverity Scan Status](https://scan.coverity.com/projects/5727/badge.svg?flat=1)](https://scan.coverity.com/projects/mame-emulator)
+| Target | Time |
+|---|---:|
+| Real hardware | approx. 47.75 s |
+| Upstream MAME | approx. 41.6 s |
+| This branch (default settings) | 47.82 s |
 
-### How to compile?
+The demo-screen counter is essentially unchanged (1889 here vs. 1892 in the
+baseline at frame 7200), so the change does not simply slow the whole game
+down uniformly.
 
-If you're on a UNIX-like system (including Linux and macOS), it could be as easy as typing
+### Default settings
 
+No environment variables are needed. The defaults baked into the code are
+equivalent to:
+
+```sh
+G3W_MODE=phase
+G3W_PHASE_BASE=0
+G3W_SUBIRQ_SWAP=1
+G3W_DMA_OFFSET_CYC=650
+G3W_SHARED_MAIN=5
+G3W_SHARED_WINDOW=240-258
+G3W_ACTIVE_ONLY=0
 ```
-make
+
+Setting any of these variables overrides its default, including setting it to
+`0` to disable that part. Other `G3W_*` variables select the earlier
+experimental models (fixed waits, slot waits, cycle-level bus arbitration,
+deadline/contention models) and tracing output; see the comments near the top
+of the wait-state code in `src/mame/konami/gradius3.cpp`.
+
+### Building and running
+
+```sh
+make SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp -j"$(nproc)"
+./gradius3 gradius3j
 ```
 
-for a full build,
+ROM files are not included in this repository.
 
+### License
+
+MAME as a whole is available under the GNU General Public License, version 2
+or later (GPL-2.0+). See the upstream project for details:
+<https://www.mamedev.org/>
+
+---
+
+## 日本語
+
+このブランチは、MAMEで『グラディウスIII』（コナミ、1989年）の4面の処理落ちを、
+実機に近い速度で再現するための非公式な実験です。MAME公式のドキュメントでは
+ありません。変更は主に `src/mame/konami/gradius3.cpp` と
+`src/mame/konami/k051960.cpp` に入っており、環境変数で切り替えられる実験用
+モデルやトレース用の仕掛けもコードに残してあります。
+
+### 改造内容
+
+1. **サブCPUのIRQ割当を入れ替え**
+   - 公式MAMEでは、サブCPUのIRQ1が240ライン、IRQ2が16ラインに割り当てられて
+     います。
+   - このブランチではIRQ1を16ライン、IRQ2を240ラインにしています。回路の
+     参考資料にある、LVBLの両エッジを使う割当に合わせたものです。
+     <https://github.com/jotego/jtcores/blob/master/cores/grad3/hdl/jtgrad3_int.v>
+   - メインCPUは、VBLANKの直後に共有RAM上の「スプライト構築中」フラグを
+     ポーリングします。公式MAMEの割当では、メインCPUが到達した時点で
+     フラグはすでに下りているため、待ちは発生しません。このブランチの
+     割当ではスプライト構築が240ラインで始まり、メインCPUのポーリングと
+     競合します。メイン側の処理が次のVBLANKエッジに間に合わないと、
+     ゲームの1tickが丸ごと1フレーム滑ります。これが、処理落ちを再現できた
+     主な理由です。
+
+2. **メインCPUのタイルアクセスへの位相同期ウェイト**
+   - メインCPUがタイル（K052109）へアクセスすると、次の3MHzスロットまで
+     待ち、さらに6MHzピクセル1つ分の同期段を待ちます。実機のDTACK調停に
+     相当する処理です。
+   - 遅延は10MHz換算で1アクセスあたり約2.1〜5.2サイクル、平均約3.6
+     サイクルです。端数はアキュムレータで持ち越し、毎回切り上げることで
+     平均がずれないようにしています。
+
+3. **DMA開始オフセットと共有RAMウェイト（タイミング調整）**
+   - スプライトDMAのビジー時間に、+650サイクルのオフセットを入れています
+     （`G3W_DMA_OFFSET_CYC=650`）。
+   - 240〜258ラインの間、メインCPUの共有RAMアクセスに1回あたり5サイクルの
+     ウェイトを入れています（`G3W_SHARED_MAIN=5`、
+     `G3W_SHARED_WINDOW=240-258`）。
+   - この2つの値は、フラグが立つ時刻とメインCPUがポーリングに到達する
+     時刻の競合を調整するためのものです。LVBLエッジからDMA通知までの
+     開始ずれと、スプライト構築中の共有RAM競合に相当しますが、実機の
+     構造として証明されたものではなく、実測に合わせた調整値です。
+
+IRQ割当の変更だけでは4面が実機より重くなったため、2と3を調整して、
+以下の実測値に合わせました。
+
+### 実測値
+
+純正ROMセットで、4面の洞窟区間から暗転までの時間です。
+
+| 対象 | 時間 |
+|---|---:|
+| 実機 | 約47.75秒 |
+| 公式MAME | 約41.6秒 |
+| このブランチ（既定設定） | 47.82秒 |
+
+デモ画面のカウンタはほぼ変わっていません（7200フレーム時点で、基準値1892に
+対して1889）。ゲーム全体を一律に遅くしているわけではありません。
+
+### 既定設定
+
+環境変数の設定は不要です。コードに組み込んだ既定値は、以下と等価です。
+
+```sh
+G3W_MODE=phase
+G3W_PHASE_BASE=0
+G3W_SUBIRQ_SWAP=1
+G3W_DMA_OFFSET_CYC=650
+G3W_SHARED_MAIN=5
+G3W_SHARED_WINDOW=240-258
+G3W_ACTIVE_ONLY=0
 ```
-make SUBTARGET=tiny
+
+これらの変数を設定すると既定値を上書きできます。`0` を設定すれば、その部分を
+無効にできます。その他の `G3W_*` 変数では、初期の実験モデル（固定ウェイト、
+スロットウェイト、サイクル単位のバス調停、期限・競合モデル）やトレース出力も
+選べます。詳細は `src/mame/konami/gradius3.cpp` のウェイト処理冒頭のコメントを
+参照してください。
+
+### ビルドと実行
+
+```sh
+make SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp -j"$(nproc)"
+./gradius3 gradius3j
 ```
 
-for a build including a small subset of supported systems.
+ROMファイルはこのリポジトリに含まれていません。
 
-See the [Compiling MAME](http://docs.mamedev.org/initialsetup/compilingmame.html) page on our documentation site for more information, including prerequisites for macOS and popular Linux distributions.
+### ライセンス
 
-For recent versions of macOS you need to install [Xcode](https://developer.apple.com/xcode/) including command-line tools and [SDL 2.0](https://github.com/libsdl-org/SDL/releases/latest).
-
-For Windows users, we provide a ready-made [build environment](http://www.mamedev.org/tools/) based on MinGW-w64.
-
-Visual Studio builds are also possible, but you still need [build environment](http://www.mamedev.org/tools/) based on MinGW-w64.
-In order to generate solution and project files just run:
-
-```
-make vs2022
-```
-or use this command to build it directly using msbuild
-
-```
-make vs2022 MSBUILD=1
-```
-
-### Coding standard
-
-MAME source code should be viewed and edited with your editor set to use four spaces per tab. Tabs are used for initial indentation of lines, with one tab used per indentation level. Spaces are used for other alignment within a line.
-
-Some parts of the code follow [Allman style](https://en.wikipedia.org/wiki/Indent_style#Allman_style); some parts of the code follow [K&R style](https://en.wikipedia.org/wiki/Indent_style#K.26R_style) -- mostly depending on who wrote the original version. **Above all else, be consistent with what you modify, and keep whitespace changes to a minimum when modifying existing source.** For new code, the majority tends to prefer Allman style, so if you don't care much, use that.
-
-All contributors need to either add a standard header for license info (on new files) or inform us of their wishes regarding which of the following licenses they would like their code to be made available under: the [BSD-3-Clause](http://opensource.org/licenses/BSD-3-Clause) license, the [LGPL-2.1](http://opensource.org/licenses/LGPL-2.1), or the [GPL-2.0](http://opensource.org/licenses/GPL-2.0).
-
-See more specific [C++ Coding Guidelines](https://docs.mamedev.org/contributing/cxx.html) on our documentation web site.
-
-## License
-
-The MAME project as a whole is made available under the terms of the
-[GNU General Public License, version 2](http://opensource.org/licenses/GPL-2.0)
-or later (GPL-2.0+), since it contains code made available under multiple
-GPL-compatible licenses.  A great majority of the source files (over 90%
-including core files) are made available under the terms of the
-[3-clause BSD License](http://opensource.org/licenses/BSD-3-Clause), and we
-would encourage new contributors to make their contributions available under the
-terms of this license.
-
-Please note that MAME is a registered trademark of Gregory Ember, and permission
-is required to use the "MAME" name, logo, or wordmark.
-
-<a href="http://opensource.org/licenses/GPL-2.0" target="_blank">
-<img align="right" width="100" src="https://opensource.org/wp-content/uploads/2009/06/OSIApproved.svg">
-</a>
-
-    Copyright (c) 1997-2026  MAMEdev and contributors
-
-    This program is free software; you can redistribute it and/or modify it
-    under the terms of the GNU General Public License version 2, as provided in
-    docs/legal/GPL-2.0.
-
-    This program is distributed in the hope that it will be useful, but WITHOUT
-    ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
-    FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
-    more details.
-
-Please see [COPYING](COPYING) for more details.
+MAME全体は、GNU General Public License version 2以降（GPL-2.0+）で
+提供されています。詳細は公式サイトを参照してください。
+<https://www.mamedev.org/>
