@@ -31,13 +31,14 @@ additional environment-tunable experiments and tracing hooks left in the code.
      hardware DTACK arbitration path.
    - The resulting delay is about 2.1-5.2 CPU cycles per access at 10 MHz,
      averaging about 3.6 cycles. A fractional accumulator preserves the true
-     average instead of rounding every access up.
+     average instead of rounding every access up. The slot phase is offset by
+     8 ticks (`G3W_PHASE=8`), a fitted value.
 
 3. **DMA start offset and shared-RAM wait (timing adjustment)**
-   - The sprite DMA busy timing is offset by +650 CPU cycles
-     (`G3W_DMA_OFFSET_CYC=650`).
-   - Main-CPU shared-RAM accesses during scanlines 240-258 wait 5 cycles each
-     (`G3W_SHARED_MAIN=5`, `G3W_SHARED_WINDOW=240-258`).
+   - The sprite DMA busy timing is offset by +585 CPU cycles
+     (`G3W_DMA_OFFSET_CYC=585`).
+   - Main-CPU shared-RAM accesses during scanlines 240-255 wait 5 cycles each
+     (`G3W_SHARED_MAIN=5`, `G3W_SHARED_WINDOW=240-255`).
    - These two values adjust the race between the flag being set and the main
      CPU reaching the poll. They correspond to the delay from the LVBL edge to
      DMA notification and to shared-RAM contention during sprite construction,
@@ -48,13 +49,13 @@ The IRQ change alone makes Stage 4 heavier than real hardware, so items 2 and
 
 ### Measurements
 
-Stage 4 span from the cave section to the blackout, stock ROM set:
+Stage 4 span from the cave section to the blackout. Upstream MAME runs the
+stock ROM set in approx. 41.6 s, vs. approx. 47.75 s on real hardware.
+With this branch's default settings:
 
-| Target | Time |
-|---|---:|
-| Real hardware | approx. 47.75 s |
-| Upstream MAME | approx. 41.6 s |
-| This branch (default settings) | 47.82 s |
+| ROM set | Real hardware | This branch |
+|---|---:|---:|
+| Stock (replay) | 47.75 s | 47.90 s |
 
 The demo-screen counter is essentially unchanged (1889 here vs. 1892 in the
 baseline at frame 7200), so the change does not simply slow the whole game
@@ -68,10 +69,11 @@ equivalent to:
 ```sh
 G3W_MODE=phase
 G3W_PHASE_BASE=0
+G3W_PHASE=8
 G3W_SUBIRQ_SWAP=1
-G3W_DMA_OFFSET_CYC=650
+G3W_DMA_OFFSET_CYC=585
 G3W_SHARED_MAIN=5
-G3W_SHARED_WINDOW=240-258
+G3W_SHARED_WINDOW=240-255
 G3W_ACTIVE_ONLY=0
 ```
 
@@ -136,14 +138,15 @@ or later (GPL-2.0+). See the upstream project for details:
      相当する処理です。
    - 遅延は10MHz換算で1アクセスあたり約2.1〜5.2サイクル、平均約3.6
      サイクルです。端数はアキュムレータで持ち越し、毎回切り上げることで
-     平均がずれないようにしています。
+     平均がずれないようにしています。スロット位相は8tickずらしてあります
+     （`G3W_PHASE=8`、実測に合わせた調整値です）。
 
 3. **DMA開始オフセットと共有RAMウェイト（タイミング調整）**
-   - スプライトDMAのビジー時間に、+650サイクルのオフセットを入れています
-     （`G3W_DMA_OFFSET_CYC=650`）。
-   - 240〜258ラインの間、メインCPUの共有RAMアクセスに1回あたり5サイクルの
+   - スプライトDMAのビジー時間に、+585サイクルのオフセットを入れています
+     （`G3W_DMA_OFFSET_CYC=585`）。
+   - 240〜255ラインの間、メインCPUの共有RAMアクセスに1回あたり5サイクルの
      ウェイトを入れています（`G3W_SHARED_MAIN=5`、
-     `G3W_SHARED_WINDOW=240-258`）。
+     `G3W_SHARED_WINDOW=240-255`）。
    - この2つの値は、フラグが立つ時刻とメインCPUがポーリングに到達する
      時刻の競合を調整するためのものです。LVBLエッジからDMA通知までの
      開始ずれと、スプライト構築中の共有RAM競合に相当しますが、実機の
@@ -154,13 +157,13 @@ IRQ割当の変更だけでは4面が実機より重くなったため、2と3�
 
 ### 実測値
 
-純正ROMセットで、4面の洞窟区間から暗転までの時間です。
+4面の洞窟区間から暗転までの時間です。純正ROMセットでは、実機の約47.75秒に
+対して公式MAMEは約41.6秒でした。このブランチの既定設定では、以下のように
+なります。
 
-| 対象 | 時間 |
-|---|---:|
-| 実機 | 約47.75秒 |
-| 公式MAME | 約41.6秒 |
-| このブランチ（既定設定） | 47.82秒 |
+| ROMセット | 実機 | このブランチ |
+|---|---:|---:|
+| 純正（リプレイ） | 47.75秒 | 47.90秒 |
 
 デモ画面のカウンタはほぼ変わっていません（7200フレーム時点で、基準値1892に
 対して1889）。ゲーム全体を一律に遅くしているわけではありません。
@@ -172,10 +175,11 @@ IRQ割当の変更だけでは4面が実機より重くなったため、2と3�
 ```sh
 G3W_MODE=phase
 G3W_PHASE_BASE=0
+G3W_PHASE=8
 G3W_SUBIRQ_SWAP=1
-G3W_DMA_OFFSET_CYC=650
+G3W_DMA_OFFSET_CYC=585
 G3W_SHARED_MAIN=5
-G3W_SHARED_WINDOW=240-258
+G3W_SHARED_WINDOW=240-255
 G3W_ACTIVE_ONLY=0
 ```
 

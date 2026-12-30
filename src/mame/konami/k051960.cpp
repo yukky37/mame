@@ -275,7 +275,7 @@ void k051960_device::vblank_callback(screen_device &screen, bool state)
 		// clear 1024 steps + copy (8/active, 1/inactive) steps @3MHz
 		// = (1152+7*active)/3 MHz, identical to MAME formula at scale=100:
 		// (2304+14*active)*4/24MHz.  Offset models DMA start-time skew.
-		static const int dma_offset = std::getenv("G3W_DMA_OFFSET_CYC") ? std::atoi(std::getenv("G3W_DMA_OFFSET_CYC")) : 650;
+		static const int dma_offset = std::getenv("G3W_DMA_OFFSET_CYC") ? std::atoi(std::getenv("G3W_DMA_OFFSET_CYC")) : 585;
 		const int64_t dur24 = int64_t(u64(ticks) * 4 * dma_scale / 100) + int64_t(dma_offset) * 24 / 10;
 		if (std::getenv("G3W_RV3"))
 			std::fprintf(stderr, "RV3 DMASTART t=%lld f=%llu v=%d h=%d active=%d dur24=%lld\n",

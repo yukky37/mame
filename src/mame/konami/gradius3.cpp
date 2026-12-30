@@ -275,9 +275,9 @@ void gradius3_state::k052109_halfword_w(offs_t offset, uint16_t data, uint16_t m
 
 // --- experimental video-bus wait states (env-tunable) ---
 // Defaults (hardware-like stage 4 timing, no env vars needed):
-//   G3W_MODE=phase G3W_PHASE_BASE=0 G3W_SUBIRQ_SWAP=1
-//   G3W_DMA_OFFSET_CYC=650 G3W_SHARED_MAIN=5
-//   G3W_SHARED_WINDOW=240-258 G3W_ACTIVE_ONLY=0
+//   G3W_MODE=phase G3W_PHASE_BASE=0 G3W_PHASE=8 G3W_SUBIRQ_SWAP=1
+//   G3W_DMA_OFFSET_CYC=585 G3W_SHARED_MAIN=5
+//   G3W_SHARED_WINDOW=240-255 G3W_ACTIVE_ONLY=0
 // Any env var, when set, overrides its default (including 0 to disable).
 // G3W_MAIN: main CPU tile (K052109) + gfxram access wait cycles (default 6)
 // G3W_SUB:  sub CPU tile + gfxram access wait cycles (default 0)
@@ -358,7 +358,7 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, i
 	// applies ONLY to main-CPU tile access by default (the only
 	// category measured to drive stage-4 span); other categories get
 	// no wait at all in this mode.
-	// Env: G3W_PHASE (slot phase 0..15 ticks, default 0),
+	// Env: G3W_PHASE (slot phase 0..15 ticks, default 8),
 	//      G3W_PHASE_SLOT (slot period ticks, default 16),
 	//      G3W_PHASE_SYNC2 (sync2 delay ticks, default 8),
 	//      G3W_PHASE_BASE / G3W_PHASE_BASE_FRAC (extra cycles/access,
@@ -370,7 +370,7 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, i
 	//        average wait is the true 3.6clk not ceil-biased).
 	if (mode && mode[0] == 'p')
 	{
-		static const int ph_phase = wait_env("G3W_PHASE", nullptr);
+		static const int ph_phase = wait_env("G3W_PHASE", nullptr, 8);
 		static const int ph_slot = wait_env("G3W_PHASE_SLOT", nullptr, 16);
 		static const int ph_sync2 = wait_env("G3W_PHASE_SYNC2", nullptr, 8);
 		static const int ph_base = wait_env("G3W_PHASE_BASE", nullptr);
@@ -716,7 +716,7 @@ static bool g3w_in_window(int vpos)
 {
 	static const char *win = std::getenv("G3W_SHARED_WINDOW");
 	static const int lo = win ? std::atoi(win) : 240;
-	static const int hi = win ? (std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263) : 258;
+	static const int hi = win ? (std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263) : 255;
 	return vpos >= lo && vpos <= hi;
 }
 
