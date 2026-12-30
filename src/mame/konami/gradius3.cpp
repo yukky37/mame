@@ -275,7 +275,9 @@ void gradius3_state::k052109_halfword_w(offs_t offset, uint16_t data, uint16_t m
 
 // --- experimental video-bus wait states (env-tunable) ---
 // Defaults (hardware-like stage 4 timing, no env vars needed):
-//   G3W_MAIN=6, G3W_ACTIVE_ONLY=1
+//   G3W_MODE=phase G3W_PHASE_BASE=0 G3W_SUBIRQ_SWAP=1
+//   G3W_DMA_OFFSET_CYC=650 G3W_SHARED_MAIN=5
+//   G3W_SHARED_WINDOW=240-258 G3W_ACTIVE_ONLY=0
 // Any env var, when set, overrides its default (including 0 to disable).
 // G3W_MAIN: main CPU tile (K052109) + gfxram access wait cycles (default 6)
 // G3W_SUB:  sub CPU tile + gfxram access wait cycles (default 0)
@@ -332,10 +334,11 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, i
 	// G3W_ACTIVE_ONLY=1: apply only during active display (vpos 16..239,
 	//   hpos 0..319); no wait in blanking.
 	// G3W_WRITE_ONLY=1 / G3W_READ_ONLY=1: restrict by access direction.
-	static const char *mode = std::getenv("G3W_MODE");
+	static const char *mode_env = std::getenv("G3W_MODE");
+	static const char *mode = mode_env ? mode_env : "phase";
 	static const int slot_period_env = wait_env("G3W_SLOT_PERIOD", nullptr);
 	static const int slot_phase = wait_env("G3W_SLOT_PHASE", nullptr);
-	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr, 1);
+	static const int active_only = wait_env("G3W_ACTIVE_ONLY", nullptr, 0);
 	static const int write_only = wait_env("G3W_WRITE_ONLY", nullptr);
 	static const int read_only = wait_env("G3W_READ_ONLY", nullptr);
 	static const int frame_eat2 = wait_env("G3W_FRAME_EAT", nullptr);
@@ -712,9 +715,8 @@ void gradius3_state::shared_trace(const char *who, bool is_write, offs_t offset,
 static bool g3w_in_window(int vpos)
 {
 	static const char *win = std::getenv("G3W_SHARED_WINDOW");
-	if (!win) return true;
-	static const int lo = std::atoi(win);
-	static const int hi = std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263;
+	static const int lo = win ? std::atoi(win) : 240;
+	static const int hi = win ? (std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263) : 258;
 	return vpos >= lo && vpos <= hi;
 }
 
@@ -759,7 +761,7 @@ uint16_t gradius3_state::shared_main_r(offs_t offset)
 				(unsigned long long)g3w_rv_counts[6][0], (unsigned long long)g3w_rv_counts[6][1]);
 		last_poll_t = t;
 	}
-	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
+	static const int w = wait_env("G3W_SHARED_MAIN", nullptr, 5);
 	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, false, 6);
 	shared_trace("main", false, offset, m_sharedram[offset]);
 	return m_sharedram[offset];
@@ -787,7 +789,7 @@ void gradius3_state::shared_main_w(offs_t offset, uint16_t data, uint16_t mem_ma
 		if (fn >= 9000 && fn < 11000 && fn != last_fn) { last_fn = fn; hist[m_screen->vpos() >> 4]++; }
 		if (fn == 11000 && last_fn != fn) { last_fn = fn; std::fprintf(stderr, "RVINC"); for (int b = 0; b < 17; b++) std::fprintf(stderr, " %llu", (unsigned long long)hist[b]); std::fprintf(stderr, "\n"); }
 	}
-	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
+	static const int w = wait_env("G3W_SHARED_MAIN", nullptr, 5);
 	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, true, 6);
 	shared_trace("main", true, offset, data);
 	COMBINE_DATA(&m_sharedram[offset]);
@@ -904,7 +906,7 @@ TIMER_DEVICE_CALLBACK_MEMBER(gradius3_state::sub_scanline)
 {
 	int scanline = param;
 
-	static const int subirq_swap = wait_env("G3W_SUBIRQ_SWAP", nullptr);
+	static const int subirq_swap = wait_env("G3W_SUBIRQ_SWAP", nullptr, 1);
 	static const int mainirq1 = wait_env("G3W_MAINIRQ1", nullptr);
 	// G3W_SUBIRQ1_LINE / G3W_SUBIRQ2_LINE override the scanlines at which
 	// sub IRQ1 (mask bit0) / IRQ2 (mask bit1) are asserted.  Defaults are
