@@ -90,6 +90,14 @@ make SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp -j"$(nproc)"
 
 ROM files are not included in this repository.
 
+### Patch
+
+The full source is not reproduced in this README. See the patch (diff
+against `master`) instead:
+
+- Diff: <https://github.com/yukky37/mame/compare/master...gradius3-wait-exp>
+- Patch file: <https://github.com/yukky37/mame/compare/master...gradius3-wait-exp.patch>
+
 ### License
 
 MAME as a whole is available under the GNU General Public License, version 2
@@ -185,6 +193,14 @@ make SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp -j"$(nproc)"
 ```
 
 ROMファイルはこのリポジトリに含まれていません。
+
+### パッチ
+
+全コードはこのREADMEには載せていません。代わりにパッチ（`master` との
+差分）を参照してください。
+
+- 差分: <https://github.com/yukky37/mame/compare/master...gradius3-wait-exp>
+- パッチファイル: <https://github.com/yukky37/mame/compare/master...gradius3-wait-exp.patch>
 
 ### ライセンス
 
