@@ -270,7 +270,18 @@ void k051960_device::vblank_callback(screen_device &screen, bool state)
 		// 32 clocks per active sprite, around 18 clocks per inactive sprite
 		const u32 ticks = (active * 32) + (128 - active) * 18;
 		static const int dma_scale = std::getenv("G3W_DMA_SCALE") ? std::atoi(std::getenv("G3W_DMA_SCALE")) : 100;
-		m_sprites_busy->adjust(attotime::from_ticks(u64(ticks) * 4 * dma_scale / 100, clock()));
+		// G3W_DMA_OFFSET_CYC: constant offset (10MHz CPU cycles, may be
+		// negative) added to DMA busy duration.  jt051960 derivation:
+		// clear 1024 steps + copy (8/active, 1/inactive) steps @3MHz
+		// = (1152+7*active)/3 MHz, identical to MAME formula at scale=100:
+		// (2304+14*active)*4/24MHz.  Offset models DMA start-time skew.
+		static const int dma_offset = std::getenv("G3W_DMA_OFFSET_CYC") ? std::atoi(std::getenv("G3W_DMA_OFFSET_CYC")) : 0;
+		const int64_t dur24 = int64_t(u64(ticks) * 4 * dma_scale / 100) + int64_t(dma_offset) * 24 / 10;
+		if (std::getenv("G3W_RV3"))
+			std::fprintf(stderr, "RV3 DMASTART t=%lld f=%llu v=%d h=%d active=%d dur24=%lld\n",
+				(long long)machine().time().as_ticks(10000000),
+				(unsigned long long)screen.frame_number(), screen.vpos(), screen.hpos(), active, (long long)dur24);
+		m_sprites_busy->adjust(attotime::from_ticks(dur24 > 0 ? u64(dur24) : 0, clock()));
 	}
 }
 

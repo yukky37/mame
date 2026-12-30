@@ -317,6 +317,7 @@ static attotime g3w_last_main_bus = attotime::zero;
 // IRQ1@16 gated by ctrl bit4 (jtgrad3 main din bits 6/5/4 = IRQ4/2/1).
 static uint64_t g3w_rv_counts[8][2];
 static int g3w_rv_on() { static const int on = std::getenv("G3W_RV2") ? 1 : 0; return on; }
+static int g3w_rv3_on() { static const int on = std::getenv("G3W_RV3") ? 1 : 0; return on; }
 void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, int cat)
 {
 	if (cat >= 1 && cat <= 7)
@@ -377,8 +378,15 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, i
 		static int64_t ph_acc = 0; // numerator remainder, units tick*10
 		const bool in_scope = (cat == 1) || (ph_scope >= 1 && cat == 3) ||
 				(ph_scope >= 2 && cat >= 2 && cat <= 5);
-		if (!in_scope)
+		if (!in_scope && cat < 6)
 			return;
+		if (cat >= 6)
+		{
+			// shared-RAM fixed wait still applies in phase mode
+			if (base_wait > 0)
+				cpu->eat_cycles(base_wait);
+			return;
+		}
 		if (ph_active)
 		{
 			const int vpos = m_screen->vpos();
@@ -617,7 +625,20 @@ uint8_t gradius3_state::k051937_wait_r(offs_t offset)
 {
 	static const int w = wait_env("G3W_OBJ", nullptr);
 	apply_wait(m_subcpu, w, false, 5);
-	return m_k051960->k051937_r(offset);
+	const uint8_t r = m_k051960->k051937_r(offset);
+	if (g3w_rv3_on() && (offset & 7) == 0)
+	{
+		static int last_busy = -1; static int64_t first_t = 0;
+		const int busy = r & 1;
+		const int64_t t = m_subcpu->local_time().as_ticks(10000000);
+		if (busy && last_busy != 1) first_t = t;
+		if (!busy && last_busy == 1)
+			std::fprintf(stderr, "RV3 DMAPOLLEND t=%lld f=%llu v=%d h=%d pc=%06x first=%lld\n",
+				(long long)t, (unsigned long long)m_screen->frame_number(), m_screen->vpos(), m_screen->hpos(),
+				m_subcpu->pc(), (long long)first_t);
+		last_busy = busy;
+	}
+	return r;
 }
 
 void gradius3_state::k051937_wait_w(offs_t offset, uint8_t data)
@@ -725,6 +746,19 @@ uint16_t gradius3_state::shared_main_r(offs_t offset)
 	g3w_hist_add(1, m_screen->vpos());
 	if (g3w_rv_on() && offset == 0x1c9b)
 		g3w_poll_trace(this, m_maincpu, m_screen, m_sharedram[offset]);
+	if (g3w_rv3_on() && offset == 0x1c9b)
+	{
+		static int64_t last_poll_t = -1000000;
+		const int64_t t = m_maincpu->local_time().as_ticks(10000000);
+		if (t - last_poll_t > 1000)
+			std::fprintf(stderr, "RV3 POLLFIRST t=%lld f=%llu v=%d h=%d pc=%06x val=%04x mtile=%llu,%llu mgfx=%llu msh=%llu,%llu\n",
+				(long long)t, (unsigned long long)m_screen->frame_number(), m_screen->vpos(), m_screen->hpos(),
+				m_maincpu->pc(), m_sharedram[offset],
+				(unsigned long long)g3w_rv_counts[1][0], (unsigned long long)g3w_rv_counts[1][1],
+				(unsigned long long)g3w_rv_counts[3][1],
+				(unsigned long long)g3w_rv_counts[6][0], (unsigned long long)g3w_rv_counts[6][1]);
+		last_poll_t = t;
+	}
 	static const int w = wait_env("G3W_SHARED_MAIN", nullptr);
 	if (g3w_in_window(m_screen->vpos())) apply_wait(m_maincpu, w, false, 6);
 	shared_trace("main", false, offset, m_sharedram[offset]);
@@ -770,6 +804,17 @@ uint16_t gradius3_state::shared_sub_r(offs_t offset)
 
 void gradius3_state::shared_sub_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
+	if (g3w_rv3_on() && offset == 0x1c9b && (mem_mask & 0xff00))
+	{
+		const int oldv = (m_sharedram[offset] >> 8) & 0xff;
+		const int newv = (data >> 8) & 0xff;
+		if ((oldv == 0) != (newv == 0))
+			std::fprintf(stderr, "RV3 %s t=%lld f=%llu v=%d h=%d pc=%06x val=%02x\n",
+				newv ? "FLAGSET" : "FLAGCLR",
+				(long long)m_subcpu->local_time().as_ticks(10000000),
+				(unsigned long long)m_screen->frame_number(), m_screen->vpos(), m_screen->hpos(),
+				m_subcpu->pc(), newv);
+	}
 	g3w_hist_add(3, m_screen->vpos());
 	static const int w = wait_env("G3W_SHARED_SUB", nullptr);
 	apply_wait(m_subcpu, w, true, 7);
@@ -794,6 +839,12 @@ void gradius3_state::cpuA_ctrl_w(offs_t offset, uint16_t data, uint16_t mem_mask
 		m_subcpu->set_input_line(INPUT_LINE_RESET, BIT(data, 3) ? CLEAR_LINE : ASSERT_LINE);
 
 		/* bit 5 enables irq */
+		if (g3w_rv3_on() && BIT(data, 5) != m_irqAen)
+			std::fprintf(stderr, "RV3 %s t=%lld f=%llu v=%d h=%d pc=%06x\n",
+				BIT(data, 5) ? "HANDLEREND" : "HANDLERSTART",
+				(long long)m_maincpu->local_time().as_ticks(10000000),
+				(unsigned long long)m_screen->frame_number(), m_screen->vpos(), m_screen->hpos(),
+				m_maincpu->pc());
 		if (g3w_rv_on() && BIT(data, 5) != m_irqAen)
 		{
 			std::fprintf(stderr, "RV2 MAINIRQ %d t=%lld f=%llu v=%d h=%d pc=%06x ctrl=%02x cnt=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
