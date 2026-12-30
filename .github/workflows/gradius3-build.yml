@@ -5,7 +5,6 @@ on:
   workflow_dispatch:
 jobs:
   linux:
-    if: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -13,11 +12,37 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev libfontconfig1-dev
       - name: Build gradius3 subtarget
         run: make -j$(nproc) SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp NOWERROR=1 USE_QTDEBUG=0
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp gradius3 README.md dist/
+          tar -czf gradius3-linux-x86_64.tar.gz -C dist .
+          ls -la gradius3-linux-x86_64.tar.gz
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: gradius3-linux
-          path: gradius3
+          path: gradius3-linux-x86_64.tar.gz
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: brew install sdl2 sdl2_ttf fontconfig
+      - name: Build gradius3 subtarget
+        run: make -j$(sysctl -n hw.ncpu) SUBTARGET=gradius3 SOURCES=src/mame/konami/gradius3.cpp NOWERROR=1 USE_QTDEBUG=0
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp gradius3 README.md dist/
+          otool -L gradius3 || true
+          tar -czf gradius3-macos-arm64.tar.gz -C dist .
+          ls -la gradius3-macos-arm64.tar.gz
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradius3-macos
+          path: gradius3-macos-arm64.tar.gz
   windows:
     runs-on: windows-2022
     defaults:
@@ -40,7 +65,7 @@ jobs:
       - name: Collect exe and DLLs
         run: |
           mkdir -p dist
-          cp gradius3.exe dist/
+          cp gradius3.exe README.md dist/
           ldd gradius3.exe || true
           for dll in $(ldd gradius3.exe | grep -i '/ucrt64/' | awk '{print $3}'); do cp -v "$dll" dist/ || true; done
           ls -la dist/
