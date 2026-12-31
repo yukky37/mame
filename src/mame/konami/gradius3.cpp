@@ -276,8 +276,9 @@ void gradius3_state::k052109_halfword_w(offs_t offset, uint16_t data, uint16_t m
 // --- experimental video-bus wait states (env-tunable) ---
 // Defaults (hardware-like stage 4 timing, no env vars needed):
 //   G3W_MODE=phase G3W_PHASE_BASE=0 G3W_PHASE=8 G3W_SUBIRQ_SWAP=1
-//   G3W_DMA_OFFSET_CYC=585 G3W_SHARED_MAIN=5
-//   G3W_SHARED_WINDOW=240-255 G3W_ACTIVE_ONLY=0
+//   G3W_PHASE_SCOPE=1 G3W_DMA_OFFSET_CYC=125 G3W_DMA_SCALE=95
+//   G3W_SHARED_MAIN=5
+//   G3W_SHARED_WINDOW=232-247 G3W_ACTIVE_ONLY=0
 // Any env var, when set, overrides its default (including 0 to disable).
 // G3W_MAIN: main CPU tile (K052109) + gfxram access wait cycles (default 6)
 // G3W_SUB:  sub CPU tile + gfxram access wait cycles (default 0)
@@ -376,7 +377,7 @@ void gradius3_state::apply_wait(cpu_device *cpu, int base_wait, bool is_write, i
 		static const int ph_base = wait_env("G3W_PHASE_BASE", nullptr);
 		static const int ph_base_frac = wait_env("G3W_PHASE_BASE_FRAC", nullptr);
 		static const int ph_active = wait_env("G3W_PHASE_ACTIVE_ONLY", nullptr);
-		static const int ph_scope = wait_env("G3W_PHASE_SCOPE", nullptr);
+		static const int ph_scope = wait_env("G3W_PHASE_SCOPE", nullptr, 1);
 		static const int ph_round = wait_env("G3W_PHASE_ROUND", nullptr);
 		static int64_t ph_acc = 0; // numerator remainder, units tick*10
 		const bool in_scope = (cat == 1) || (ph_scope >= 1 && cat == 3) ||
@@ -715,8 +716,8 @@ void gradius3_state::shared_trace(const char *who, bool is_write, offs_t offset,
 static bool g3w_in_window(int vpos)
 {
 	static const char *win = std::getenv("G3W_SHARED_WINDOW");
-	static const int lo = win ? std::atoi(win) : 240;
-	static const int hi = win ? (std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263) : 255;
+	static const int lo = win ? std::atoi(win) : 232;
+	static const int hi = win ? (std::strchr(win, '-') ? std::atoi(std::strchr(win, '-') + 1) : 263) : 247;
 	return vpos >= lo && vpos <= hi;
 }
 

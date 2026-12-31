@@ -1,8 +1,10 @@
-# Gradius III timing experiments for MAME
+# Gradius III timing experiments for MAME (Gradius III timing build v1.0.1)
 
 [English](#english) | [日本語](#日本語)
 
 ## English
+
+Version: Gradius III timing build v1.0.1 (2026-12-31)
 
 This branch is an unofficial experiment to reproduce the Stage 4 slowdown of
 *Gradius III* (Konami, 1989) in MAME at close to real-hardware speed. It is not
@@ -26,7 +28,7 @@ additional environment-tunable experiments and tracing hooks left in the code.
      of the reproduced slowdown.
 
 2. **Phase-synchronised wait for main-CPU tile access**
-   - A main-CPU tile (K052109) access waits for the next 3 MHz slot, then for a
+   - A main-CPU tile (K052109) and gfx access waits for the next 3 MHz slot, then for a
      second synchronisation stage one 6 MHz pixel later. This models the
      hardware DTACK arbitration path.
    - The resulting delay is about 2.1-5.2 CPU cycles per access at 10 MHz,
@@ -35,10 +37,10 @@ additional environment-tunable experiments and tracing hooks left in the code.
      8 ticks (`G3W_PHASE=8`), a fitted value.
 
 3. **DMA start offset and shared-RAM wait (timing adjustment)**
-   - The sprite DMA busy timing is offset by +585 CPU cycles
-     (`G3W_DMA_OFFSET_CYC=585`).
-   - Main-CPU shared-RAM accesses during scanlines 240-255 wait 5 cycles each
-     (`G3W_SHARED_MAIN=5`, `G3W_SHARED_WINDOW=240-255`).
+   - The sprite DMA busy timing is offset by +125 CPU cycles and scaled to 95%
+     (`G3W_DMA_OFFSET_CYC=125`, `G3W_DMA_SCALE=95`).
+   - Main-CPU shared-RAM accesses during scanlines 232-247 wait 5 cycles each
+     (`G3W_SHARED_MAIN=5`, `G3W_SHARED_WINDOW=232-247`).
    - These two values adjust the race between the flag being set and the main
      CPU reaching the poll. They correspond to the delay from the LVBL edge to
      DMA notification and to shared-RAM contention during sprite construction,
@@ -55,7 +57,7 @@ With this branch's default settings:
 
 | ROM set | Real hardware | This branch |
 |---|---:|---:|
-| Stock (replay) | 47.75 s | 47.90 s |
+| Stock (replay) | 47.75 s | 47.80 s |
 
 The demo-screen counter is essentially unchanged (1889 here vs. 1892 in the
 baseline at frame 7200), so the change does not simply slow the whole game
@@ -71,9 +73,11 @@ G3W_MODE=phase
 G3W_PHASE_BASE=0
 G3W_PHASE=8
 G3W_SUBIRQ_SWAP=1
-G3W_DMA_OFFSET_CYC=585
+G3W_PHASE_SCOPE=1
+G3W_DMA_OFFSET_CYC=125
+G3W_DMA_SCALE=95
 G3W_SHARED_MAIN=5
-G3W_SHARED_WINDOW=240-255
+G3W_SHARED_WINDOW=232-247
 G3W_ACTIVE_ONLY=0
 ```
 
@@ -110,6 +114,8 @@ or later (GPL-2.0+). See the upstream project for details:
 
 ## 日本語
 
+バージョン: Gradius III timing build v1.0.1（2026-12-31）
+
 このブランチは、MAMEで『グラディウスIII』（コナミ、1989年）の4面の処理落ちを、
 実機に近い速度で再現するための非公式な実験です。MAME公式のドキュメントでは
 ありません。変更は主に `src/mame/konami/gradius3.cpp` と
@@ -133,7 +139,7 @@ or later (GPL-2.0+). See the upstream project for details:
      主な理由です。
 
 2. **メインCPUのタイルアクセスへの位相同期ウェイト**
-   - メインCPUがタイル（K052109）へアクセスすると、次の3MHzスロットまで
+   - メインCPUがタイル（K052109）やgfxへアクセスすると、次の3MHzスロットまで
      待ち、さらに6MHzピクセル1つ分の同期段を待ちます。実機のDTACK調停に
      相当する処理です。
    - 遅延は10MHz換算で1アクセスあたり約2.1〜5.2サイクル、平均約3.6
@@ -142,11 +148,11 @@ or later (GPL-2.0+). See the upstream project for details:
      （`G3W_PHASE=8`、実測に合わせた調整値です）。
 
 3. **DMA開始オフセットと共有RAMウェイト（タイミング調整）**
-   - スプライトDMAのビジー時間に、+585サイクルのオフセットを入れています
-     （`G3W_DMA_OFFSET_CYC=585`）。
-   - 240〜255ラインの間、メインCPUの共有RAMアクセスに1回あたり5サイクルの
+   - スプライトDMAのビジー時間に、+125サイクルのオフセットと95%のスケールを入れています
+     （`G3W_DMA_OFFSET_CYC=125`、`G3W_DMA_SCALE=95`）。
+   - 232〜247ラインの間、メインCPUの共有RAMアクセスに1回あたり5サイクルの
      ウェイトを入れています（`G3W_SHARED_MAIN=5`、
-     `G3W_SHARED_WINDOW=240-255`）。
+     `G3W_SHARED_WINDOW=232-247`）。
    - この2つの値は、フラグが立つ時刻とメインCPUがポーリングに到達する
      時刻の競合を調整するためのものです。LVBLエッジからDMA通知までの
      開始ずれと、スプライト構築中の共有RAM競合に相当しますが、実機の
@@ -163,7 +169,7 @@ IRQ割当の変更だけでは4面が実機より重くなったため、2と3�
 
 | ROMセット | 実機 | このブランチ |
 |---|---:|---:|
-| 純正（リプレイ） | 47.75秒 | 47.90秒 |
+| 純正（リプレイ） | 47.75秒 | 47.80秒 |
 
 デモ画面のカウンタはほぼ変わっていません（7200フレーム時点で、基準値1892に
 対して1889）。ゲーム全体を一律に遅くしているわけではありません。
@@ -177,9 +183,11 @@ G3W_MODE=phase
 G3W_PHASE_BASE=0
 G3W_PHASE=8
 G3W_SUBIRQ_SWAP=1
-G3W_DMA_OFFSET_CYC=585
+G3W_PHASE_SCOPE=1
+G3W_DMA_OFFSET_CYC=125
+G3W_DMA_SCALE=95
 G3W_SHARED_MAIN=5
-G3W_SHARED_WINDOW=240-255
+G3W_SHARED_WINDOW=232-247
 G3W_ACTIVE_ONLY=0
 ```
 
